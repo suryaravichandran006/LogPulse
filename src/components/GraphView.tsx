@@ -1,7 +1,7 @@
 "use client";
-import { useMemo } from "react";
+import { useMemo, useRef, useState, useEffect } from "react";
 import type { EdgeType, GraphEdge, GraphNode } from "@/lib/engine/types";
-import { healthColor } from "./ui";
+import { healthColor, inputCls, Btn } from "./ui";
 
 export const EDGE_STYLE: Record<EdgeType, { color: string; dash?: string; label: string; width: number }> = {
   depends_on: { color: "#94a3b8", label: "Depends on", width: 1.5 },
@@ -15,7 +15,13 @@ export const EDGE_STYLE: Record<EdgeType, { color: string; dash?: string; label:
   recommended_for: { color: "#60a5fa", label: "Recommended for", width: 1.5 },
 };
 
-const SEV_FILL: Record<string, string> = { info: "#0ea5e9", low: "#34d399", medium: "#fbbf24", high: "#fb923c", critical: "#f87171" };
+const SEV_FILL: Record<string, string> = {
+  info: "#0ea5e9",
+  low: "#34d399",
+  medium: "#fbbf24",
+  high: "#fb923c",
+  critical: "#f87171",
+};
 
 export interface LaidNode extends GraphNode {
   x: number;
@@ -30,7 +36,8 @@ export function layoutGraph(nodes: GraphNode[], edges: GraphEdge[]): { nodes: La
   const ids = new Set(svc.map((n) => n.id));
   const rank = new Map<string, number>(svc.map((n) => [n.id, 0]));
   const dep = edges.filter((e) => e.type === "depends_on" && ids.has(e.source) && ids.has(e.target));
-  for (let it = 0; it < 12; it++) for (const e of dep) rank.set(e.target, Math.max(rank.get(e.target)!, rank.get(e.source)! + 1));
+  for (let it = 0; it < 12; it++)
+    for (const e of dep) rank.set(e.target, Math.max(rank.get(e.target)!, rank.get(e.source)! + 1));
   const attached = new Map<string, GraphNode[]>();
   const side: GraphNode[] = [];
   for (const n of nodes) {
@@ -53,18 +60,48 @@ export function layoutGraph(nodes: GraphNode[], edges: GraphEdge[]): { nodes: La
     const stack = Math.max(0, ...row.map((n) => (attached.get(n.id) ?? []).length));
     row.forEach((n, i) => {
       const x = 20 + i * colW;
-      laid.push({ ...n, x, y, w: 170, h: 32 });
-      (attached.get(n.id) ?? []).forEach((a, k) => laid.push({ ...a, x: x + 10, y: y + 40 + k * 24, w: 160, h: 20 }));
+      laid.push({ ...n, x, y, w: 182, h: 40 });
+      (attached.get(n.id) ?? []).forEach((a, k) => laid.push({ ...a, x: x + 10, y: y + 48 + k * 36, w: 164, h: 30 }));
       maxX = Math.max(maxX, x + 180);
     });
-    y += 60 + stack * 24 + 20;
+    y += 76 + stack * 36 + 20;
   }
   side.forEach((n, i) => laid.push({ ...n, x: maxX + 40, y: 30 + i * 52, w: 220, h: 40 }));
   return { nodes: laid, width: maxX + (side.length ? 290 : 40), height: Math.max(y, side.length * 52 + 40) + 10 };
 }
 
-export function GraphView({ nodes, edges, selectedId, onSelect, highlightPath = true, height = 520, nodeFill }: { nodes: GraphNode[]; edges: GraphEdge[]; selectedId?: string | null; onSelect?: (id: string | null) => void; highlightPath?: boolean; height?: number; nodeFill?: (n: GraphNode) => string | undefined }) {
-  const lay = useMemo(() => layoutGraph(nodes, edges), [nodes, edges]);
+export function GraphView({
+  nodes,
+  edges: allEdges,
+  selectedId,
+  onSelect,
+  highlightPath = true,
+  height = 520,
+  nodeFill,
+}: {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  selectedId?: string | null;
+  onSelect?: (id: string | null) => void;
+  highlightPath?: boolean;
+  height?: number;
+  nodeFill?: (n: GraphNode) => string | undefined;
+}) {
+  const [relation, setRelation] = useState("");
+  const [zoom, setZoom] = useState<number | null>(null);
+  const [query, setQuery] = useState("");
+  const [size, setSize] = useState({ width: 760, height });
+  const canvas = useRef<HTMLDivElement>(null);
+  const frame = useRef<HTMLDivElement>(null);
+  const drag = useRef<{ x: number; y: number } | null>(null);
+  const edges = useMemo(() => allEdges.filter((e) => !relation || e.type === relation), [allEdges, relation]);
+  useEffect(() => {
+    const el = canvas.current!;
+    const observer = new ResizeObserver(() => setSize({ width: el.clientWidth, height: el.clientHeight }));
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
+  const lay = useMemo(() => layoutGraph(nodes, allEdges), [nodes, allEdges]);
   const pos = useMemo(() => new Map(lay.nodes.map((n) => [n.id, n])), [lay]);
   const neighbors = useMemo(() => {
     const s = new Set<string>();
@@ -77,80 +114,272 @@ export function GraphView({ nodes, edges, selectedId, onSelect, highlightPath = 
     }
     return s;
   }, [selectedId, edges]);
-  const used = [...new Set(edges.map((e) => e.type))];
+  const used = Array.from(new Set(allEdges.map((e) => e.type)));
+  const fit = Math.min(1, size.width / lay.width, size.height / lay.height);
+  const scale = zoom ?? Math.max(0.92, fit);
+  function focus(id: string) {
+    const n = pos.get(id);
+    if (!n) return;
+    onSelect?.(n.id);
+    setZoom(1);
+    requestAnimationFrame(() =>
+      canvas.current?.scrollTo({ left: n.x + n.w / 2 - size.width / 2, top: n.y + n.h / 2 - size.height / 2 }),
+    );
+  }
+  const results = query.trim() ? lay.nodes.filter((n) => n.label.toLowerCase().includes(query.trim().toLowerCase())) : [];
   return (
-    <div>
-      <div className="overflow-auto rounded border border-line bg-panel2" style={{ maxHeight: height }}>
-        <svg width={lay.width} height={lay.height} role="img" aria-label={`Graph with ${nodes.length} nodes and ${edges.length} relationships`} onClick={() => onSelect?.(null)}>
-          <defs>
-            {Object.entries(EDGE_STYLE).map(([k, s]) => (
-              <marker key={k} id={`arr-${k}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-                <path d="M 0 0 L 10 5 L 0 10 z" fill={s.color} />
-              </marker>
-            ))}
-          </defs>
-          {edges.map((e) => {
-            const a = pos.get(e.source);
-            const b = pos.get(e.target);
-            if (!a || !b) return null;
-            const st = EDGE_STYLE[e.type];
-            const x1 = a.x + a.w / 2;
-            const y1 = a.y + a.h / 2;
-            const x2 = b.x + b.w / 2;
-            const y2 = b.y + b.h / 2;
-            const dx = x2 - x1;
-            const dy = y2 - y1;
-            const len = Math.hypot(dx, dy) || 1;
-            const cutA = Math.min(len / 2, Math.abs(dy) > Math.abs(dx) * 0.4 ? a.h / 2 + 2 : a.w / 2 + 2);
-            const cutB = Math.min(len / 2, Math.abs(dy) > Math.abs(dx) * 0.4 ? b.h / 2 + 6 : b.w / 2 + 6);
-            const sx = x1 + (dx / len) * cutA;
-            const sy = y1 + (dy / len) * cutA;
-            const ex = x2 - (dx / len) * cutB;
-            const ey = y2 - (dy / len) * cutB;
-            const mx = (sx + ex) / 2 - (dy / len) * 18;
-            const my = (sy + ey) / 2 + (dx / len) * 18;
-            const dim = selectedId && !(neighbors.has(e.source) && neighbors.has(e.target));
-            const path = highlightPath && e.onPath;
-            return (
-              <g key={e.id} opacity={dim ? 0.12 : 1}>
-                <path d={`M ${sx} ${sy} Q ${mx} ${my} ${ex} ${ey}`} fill="none" stroke={path ? "#f87171" : st.color} strokeWidth={path ? 3 : st.width} strokeDasharray={st.dash} markerEnd={`url(#arr-${e.type})`}>
-                  <title>{`${st.label}${e.label ? ` — ${e.label}` : ""}${e.inferred ? " (inferred)" : ""}`}</title>
-                </path>
-                {e.label && (e.type === "temporally_precedes" || e.type === "shares_trace") && (
-                  <text x={mx} y={my} fontSize={9} fill={st.color} textAnchor="middle">{e.label}</text>
-                )}
-              </g>
-            );
-          })}
-          {lay.nodes.map((n) => {
-            const sel = n.id === selectedId;
-            const dim = selectedId && !neighbors.has(n.id);
-            const isSvc = n.type === "service" || n.type === "infrastructure";
-            const fill = nodeFill?.(n) ?? (n.severity ? SEV_FILL[n.severity] : n.type === "hypothesis" ? "#a78bfa" : n.type === "recommendation" ? "#60a5fa" : n.type === "deployment" ? "#22d3ee" : n.type === "incident" ? "#f87171" : "#64748b");
-            return (
-              <g key={n.id} transform={`translate(${n.x},${n.y})`} opacity={dim ? 0.2 : 1} style={{ cursor: "pointer" }} tabIndex={0} role="button" aria-label={`${n.type.replace(/_/g, " ")}: ${n.label}`} onClick={(ev) => { ev.stopPropagation(); onSelect?.(n.id); }} onKeyDown={(ev) => (ev.key === "Enter" || ev.key === " ") && onSelect?.(n.id)}>
-                <rect width={n.w} height={n.h} rx={isSvc ? 6 : 4} fill="var(--panel)" stroke={sel ? "var(--accent)" : fill} strokeWidth={sel ? 3 : isSvc ? 2 : 1.2} strokeDasharray={n.type === "infrastructure" ? "5 3" : undefined} />
-                <rect width={5} height={n.h} rx={2} fill={fill} />
-                <text x={12} y={n.h / 2 + 4} fontSize={isSvc ? 12 : 10.5} fill="var(--ink)" fontWeight={isSvc ? 600 : 400}>
-                  {(n.type === "hypothesis" ? "◆ " : n.type === "recommendation" ? "➜ " : n.type === "deployment" ? "⇪ " : n.type === "metric_anomaly" ? "∿ " : n.type === "log_event" ? "≣ " : n.type === "infrastructure" ? "▣ " : "") + (n.label.length > (isSvc ? 22 : 28) ? `${n.label.slice(0, isSvc ? 21 : 27)}…` : n.label)}
-                </text>
-                <title>{`${n.type.replace(/_/g, " ")} · ${n.label}${n.detail ? `\n${n.detail}` : ""}`}</title>
-              </g>
-            );
-          })}
-        </svg>
+    <div ref={frame} className="graph">
+      <div className="mb-3 flex flex-wrap gap-2">
+        <input
+          className={inputCls + " w-36"}
+          placeholder="Find node"
+          aria-label="Find node"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" && results[0]) focus(results[0].id);
+          }}
+        />
+        <select
+          className={inputCls + " max-w-44"}
+          value={relation}
+          aria-label="Relationship"
+          onChange={(e) => setRelation(e.target.value)}
+        >
+          <option value="">All edges</option>
+          {used.map((t) => (
+            <option key={t} value={t}>
+              {EDGE_STYLE[t].label}
+            </option>
+          ))}
+        </select>
+        <Btn title="Zoom out" onClick={() => setZoom(Math.max(0.15, scale / 1.25))}>
+          −
+        </Btn>
+        <Btn title="Zoom in" onClick={() => setZoom(Math.min(3, scale * 1.25))}>
+          +
+        </Btn>
+        <Btn onClick={() => setZoom(fit)}>Fit</Btn>
+        <Btn
+          onClick={() => {
+            setQuery("");
+            setZoom(null);
+            setRelation("");
+            onSelect?.(null);
+            canvas.current?.scrollTo(0, 0);
+          }}
+        >
+          Reset
+        </Btn>
+        <Btn onClick={() => (document.fullscreenElement ? document.exitFullscreen() : frame.current?.requestFullscreen())}>
+          Full screen
+        </Btn>
       </div>
-      <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-mute" aria-label="Legend">
+      {query && (
+        <div className="mb-2 flex max-h-32 flex-wrap gap-2 overflow-auto">
+          {results.length
+            ? results.map((n) => (
+                <Btn key={n.id} onClick={() => focus(n.id)}>
+                  {n.label}
+                </Btn>
+              ))
+            : "No matching nodes"}
+        </div>
+      )}
+      <div className="relative">
+        <div
+          ref={canvas}
+          className="canvas"
+          style={{ height }}
+          onPointerDown={(e) => {
+            if (e.pointerType !== "mouse" || e.button !== 0 || (e.target as Element).closest("[role=button]")) return;
+            const el = e.currentTarget;
+            el.setPointerCapture(e.pointerId);
+            drag.current = { x: el.scrollLeft + e.clientX, y: el.scrollTop + e.clientY };
+          }}
+          onPointerMove={(e) => {
+            if (drag.current) e.currentTarget.scrollTo(drag.current.x - e.clientX, drag.current.y - e.clientY);
+          }}
+          onLostPointerCapture={() => (drag.current = null)}
+        >
+          <svg
+            style={{ flexShrink: 0, margin: "auto" }}
+            width={lay.width * scale}
+            height={lay.height * scale}
+            viewBox={`0 0 ${lay.width} ${lay.height}`}
+            role="group"
+            aria-label={`Graph with ${nodes.length} nodes and ${edges.length} relationships`}
+            onClick={() => onSelect?.(null)}
+          >
+            <defs>
+              {Object.entries(EDGE_STYLE).map(([k, s]) => (
+                <marker
+                  key={k}
+                  id={`arr-${k}`}
+                  viewBox="0 0 10 10"
+                  refX="9"
+                  refY="5"
+                  markerWidth="7"
+                  markerHeight="7"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 0 L 10 5 L 0 10 z" fill={s.color} />
+                </marker>
+              ))}
+            </defs>
+            {edges.map((e) => {
+              const a = pos.get(e.source);
+              const b = pos.get(e.target);
+              if (!a || !b) return null;
+              const st = EDGE_STYLE[e.type];
+              const x1 = a.x + a.w / 2;
+              const y1 = a.y + a.h / 2;
+              const x2 = b.x + b.w / 2;
+              const y2 = b.y + b.h / 2;
+              const dx = x2 - x1;
+              const dy = y2 - y1;
+              const len = Math.hypot(dx, dy) || 1;
+              const cutA = Math.min(len / 2, Math.abs(dy) > Math.abs(dx) * 0.4 ? a.h / 2 + 2 : a.w / 2 + 2);
+              const cutB = Math.min(len / 2, Math.abs(dy) > Math.abs(dx) * 0.4 ? b.h / 2 + 6 : b.w / 2 + 6);
+              const sx = x1 + (dx / len) * cutA;
+              const sy = y1 + (dy / len) * cutA;
+              const ex = x2 - (dx / len) * cutB;
+              const ey = y2 - (dy / len) * cutB;
+              const mx = (sx + ex) / 2 - (dy / len) * 18;
+              const my = (sy + ey) / 2 + (dx / len) * 18;
+              const dim = selectedId && !(neighbors.has(e.source) && neighbors.has(e.target));
+              const path = highlightPath && e.onPath;
+              return (
+                <g key={e.id} opacity={dim ? 0.12 : 1}>
+                  <path
+                    d={`M ${sx} ${sy} Q ${mx} ${my} ${ex} ${ey}`}
+                    fill="none"
+                    stroke={path ? "#f87171" : st.color}
+                    strokeWidth={path ? 3 : st.width}
+                    strokeDasharray={e.inferred ? "6 4" : st.dash}
+                    markerEnd={`url(#arr-${e.type})`}
+                  >
+                    <title>{`${st.label}${e.label ? ` — ${e.label}` : ""}${e.inferred ? " (inferred)" : ""}`}</title>
+                  </path>
+                  {e.label && (e.type === "temporally_precedes" || e.type === "shares_trace") && (
+                    <text x={mx} y={my} fontSize={12} fill={st.color} textAnchor="middle">
+                      {e.label}
+                    </text>
+                  )}
+                </g>
+              );
+            })}
+            {lay.nodes.map((n) => {
+              const sel = n.id === selectedId;
+              const dim = selectedId && !neighbors.has(n.id);
+              const isSvc = n.type === "service" || n.type === "infrastructure";
+              const fill =
+                nodeFill?.(n) ??
+                (n.severity
+                  ? SEV_FILL[n.severity]
+                  : n.type === "hypothesis"
+                    ? "#a78bfa"
+                    : n.type === "recommendation"
+                      ? "#60a5fa"
+                      : n.type === "deployment"
+                        ? "#22d3ee"
+                        : n.type === "incident"
+                          ? "#f87171"
+                          : "#64748b");
+              return (
+                <g
+                  key={n.id}
+                  transform={`translate(${n.x},${n.y})`}
+                  opacity={dim ? 0.48 : 1}
+                  style={{ cursor: "pointer" }}
+                  tabIndex={0}
+                  role="button"
+                  aria-label={`${n.type.replace(/_/g, " ")}: ${n.label}`}
+                  onClick={(ev) => {
+                    ev.stopPropagation();
+                    onSelect?.(n.id);
+                  }}
+                  onKeyDown={(ev) => (ev.key === "Enter" || ev.key === " ") && onSelect?.(n.id)}
+                >
+                  <rect
+                    width={n.w}
+                    height={n.h}
+                    rx={isSvc ? 6 : 4}
+                    fill="var(--panel)"
+                    stroke={sel ? "var(--accent)" : fill}
+                    strokeWidth={sel ? 3 : isSvc ? 2 : 1.2}
+                    strokeDasharray={n.type === "infrastructure" ? "5 3" : undefined}
+                  />
+                  <rect width={5} height={n.h} rx={2} fill={fill} />
+                  <text x={12} y={n.h / 2 + 4} fontSize={13} fill="var(--ink)" fontWeight={isSvc ? 600 : 400}>
+                    {(n.type === "hypothesis"
+                      ? "◆ "
+                      : n.type === "recommendation"
+                        ? "➜ "
+                        : n.type === "deployment"
+                          ? "⇪ "
+                          : n.type === "metric_anomaly"
+                            ? "∿ "
+                            : n.type === "log_event"
+                              ? "≣ "
+                              : n.type === "infrastructure"
+                                ? "▣ "
+                                : "") +
+                      (n.label.length > (isSvc ? 19 : 17) ? `${n.label.slice(0, isSvc ? 18 : 16)}…` : n.label)}
+                  </text>
+                  <title>{`${n.type.replace(/_/g, " ")} · ${n.label}${n.detail ? `\n${n.detail}` : ""}`}</title>
+                </g>
+              );
+            })}
+          </svg>
+        </div>
+        {(lay.width * scale > size.width || lay.height * scale > size.height) && (
+          <svg
+            className="absolute right-3 bottom-3 rounded border border-line bg-panel"
+            width="116"
+            height="80"
+            viewBox={`0 0 ${lay.width} ${lay.height}`}
+            aria-label="Node overview"
+          >
+            {lay.nodes.map((n) => (
+              <rect
+                key={n.id}
+                x={n.x}
+                y={n.y}
+                width={n.w}
+                height={n.h}
+                fill={selectedId === n.id ? "var(--accent)" : "var(--mute)"}
+                onClick={() => focus(n.id)}
+                style={{ cursor: "pointer" }}
+              />
+            ))}
+          </svg>
+        )}
+      </div>
+      <ul className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs text-mute" aria-label="Legend">
         {used.map((t) => (
           <li key={t} className="flex items-center gap-1.5">
             <svg width="26" height="8" aria-hidden>
-              <line x1="0" y1="4" x2="26" y2="4" stroke={EDGE_STYLE[t].color} strokeWidth={EDGE_STYLE[t].width + 0.5} strokeDasharray={EDGE_STYLE[t].dash} />
+              <line
+                x1="0"
+                y1="4"
+                x2="26"
+                y2="4"
+                stroke={EDGE_STYLE[t].color}
+                strokeWidth={EDGE_STYLE[t].width + 0.5}
+                strokeDasharray={EDGE_STYLE[t].dash}
+              />
             </svg>
             {EDGE_STYLE[t].label}
           </li>
         ))}
         {highlightPath && edges.some((e) => e.onPath) && (
-          <li className="flex items-center gap-1.5"><svg width="26" height="8" aria-hidden><line x1="0" y1="4" x2="26" y2="4" stroke="#f87171" strokeWidth="3" /></svg>Likely propagation path</li>
+          <li className="flex items-center gap-1.5">
+            <svg width="26" height="8" aria-hidden>
+              <line x1="0" y1="4" x2="26" y2="4" stroke="#f87171" strokeWidth="3" />
+            </svg>
+            Likely propagation path
+          </li>
         )}
       </ul>
     </div>

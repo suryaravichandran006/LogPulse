@@ -8,9 +8,9 @@ async function signInIfPrompted(page: Page) {
   const emailInput = page.getByLabel("Email");
   if ((await emailInput.count()) > 0) {
     await emailInput.fill(ADMIN_EMAIL);
-    await page.getByLabel("Password").fill(ADMIN_PASSWORD);
+    await page.getByLabel("Password", { exact: true }).fill(ADMIN_PASSWORD);
     await page.getByRole("button", { name: /^Sign in$/i }).click();
-    await page.getByRole("button", { name: "Sign out" }).waitFor();
+    await page.getByLabel("Account", { exact: true }).waitFor();
   }
 }
 
@@ -53,7 +53,8 @@ test("full operator workflow executes cleanly across all views", async ({ page }
   ];
 
   for (const [route, heading] of routes) {
-    await page.goto(route);
+    await page.locator('nav a[href="' + route + '"]').click();
+    await page.waitForURL(route);
     await page.waitForLoadState("networkidle");
     await expect(page.getByRole("heading", { name: heading }).first()).toBeVisible();
   }
@@ -65,6 +66,7 @@ test("full operator workflow executes cleanly across all views", async ({ page }
   if ((await firstIncidentLink.count()) > 0) {
     await firstIncidentLink.click();
     await page.waitForLoadState("networkidle");
+    await page.getByRole("button", { name: "Notes", exact: true }).click();
     await expect(page.getByText(/Investigation notes \(persisted\)/i)).toBeVisible();
     await page.getByLabel("Investigation note").fill("E2E verified causal evidence check");
     await page.getByRole("button", { name: /^Add note$/i }).click();
@@ -77,6 +79,7 @@ test("full operator workflow executes cleanly across all views", async ({ page }
   const runBtn = page.getByRole("button", { name: /^(Re-run|Run) evaluation$/i });
   await expect(runBtn).toBeVisible();
   await runBtn.click();
+  await page.getByRole("button", { name: "LogHub", exact: true }).click({ timeout: 20000 });
   await expect(page.getByText(/Real-world LogHub validation/i)).toBeVisible({ timeout: 20_000 });
   await expect(page.getByText(/Authentic LogHub/i).first()).toBeVisible();
 

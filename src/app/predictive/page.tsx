@@ -2,11 +2,24 @@
 import { useEffect, useMemo, useState } from "react";
 import { useApp } from "@/components/AppProvider";
 import { FactorBars, ForecastChart, RiskTimelineChart } from "@/components/charts";
-import { EvidenceChip, ModeNotice } from "@/components/common";
-import { Bar, Btn, Card, Disclosure, Empty, HealthBadge, PageHeader, RiskBadge, fmtTime, inputCls, pctf } from "@/components/ui";
+import { EvidenceChip } from "@/components/common";
+import {
+  Bar,
+  Btn,
+  Card,
+  Disclosure,
+  Empty,
+  HealthBadge,
+  PageHeader,
+  RiskBadge,
+  fmtTime,
+  inputCls,
+  pctf,
+} from "@/components/ui";
 
 export default function Predictive() {
   const { analysis: a, horizon, setHorizon, url } = useApp();
+  const [forecast, setForecast] = useState("");
   const [sel, setSel] = useState<string | null>(null);
   const [cmp, setCmp] = useState<string[]>([]);
   useEffect(() => {
@@ -19,82 +32,315 @@ export default function Predictive() {
   if (!a) return <Empty title="No analysis available" />;
   const cur = a.services.find((s) => s.service === (sel ?? ranked[0]?.service)) ?? ranked[0];
   const preds = a.predictions.filter((p) => p.service === cur?.service);
+  const selected = preds.find((p) => p.id === forecast) ?? preds[0];
   const eff = horizon ?? 30;
   const compSet = cmp.length ? cmp : cur ? [cur.service] : [];
   const lines = compSet.map((s) => ({ key: s, label: s }));
   const data = a.riskTimeline.map((r) => ({ ts: r.ts, system: r.system, ...r.perService }));
   return (
     <div className="space-y-4">
-      <PageHeader title="Predictive Intelligence" subtitle="Explainable service risk scores and threshold-crossing forecasts. Scores are heuristic (0–100), separate from evidence strength, and never presented as failure probabilities.">
-        <span className="text-[11px] text-mute">Forecast horizon</span>
-        {[5, 15, 30, 60].map((h) => <Btn key={h} variant={eff === h ? "primary" : "default"} onClick={() => setHorizon(h)}>{h} min</Btn>)}
-        <a href={url("export", { type: "predictions" })}><Btn>Export CSV</Btn></a>
+      <PageHeader title="Predictive Intelligence" subtitle="Compare service risk and inspect threshold estimates.">
+        <span className="text-xs text-mute">Forecast horizon</span>
+        {[5, 15, 30, 60].map((h) => (
+          <Btn key={h} variant={eff === h ? "primary" : "default"} onClick={() => setHorizon(h)}>
+            {h} min
+          </Btn>
+        ))}
+        <a className="export" href={url("export", { type: "predictions" })}>
+          Export CSV
+        </a>
       </PageHeader>
-      <ModeNotice />
-      {!a.baselineReady && <Disclosure tone="warn">Insufficient data: baseline learning is incomplete, so no risk or forecast is produced.</Disclosure>}
+
+      {!a.baselineReady && (
+        <Disclosure tone="warn">
+          Insufficient data: baseline learning is incomplete, so no risk or forecast is produced.
+        </Disclosure>
+      )}
       <div className="grid gap-4 xl:grid-cols-3">
-        <Card title="Service risk ranking" subtitle={`Horizon ${eff} min · click a service to inspect why`} className="xl:col-span-1">
-          <ul className="space-y-1">
+        <Card
+          title="Service risk ranking"
+          subtitle={`Horizon ${eff} min · click a service to inspect why`}
+          className="xl:col-span-1"
+        >
+          <ul className="max-h-[480px] overflow-auto space-y-2">
             {ranked.map((s) => (
               <li key={s.service}>
-                <button onClick={() => setSel(s.service)} className={`w-full rounded border p-1.5 text-left text-[12px] ${cur?.service === s.service ? "border-accent bg-accent/10" : "border-line hover:border-accent/50"}`}>
-                  <div className="flex items-center justify-between gap-2"><span className="font-medium">{s.label}</span><span className="flex items-center gap-1.5">{s.status === "unknown" ? <HealthBadge status="unknown" /> : <RiskBadge cls={s.risk.riskClass} score={s.risk.score} />}</span></div>
-                  <Bar value={s.risk.score / 100} color={s.risk.riskClass === "critical" ? "#f87171" : s.risk.riskClass === "high" ? "#fb923c" : s.risk.riskClass === "moderate" ? "#fbbf24" : "#34d399"} label={`Risk ${s.label}`} />
+                <button
+                  onClick={() => {
+                    setSel(s.service);
+                    setCmp([]);
+                  }}
+                  className={`w-full rounded border p-1.5 text-left text-sm ${cur?.service === s.service ? "border-accent bg-accent/10" : "border-line hover:border-accent/50"}`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-medium">{s.label}</span>
+                    <span className="flex items-center gap-1.5">
+                      {s.status === "unknown" ? (
+                        <HealthBadge status="unknown" />
+                      ) : (
+                        <RiskBadge cls={s.risk.riskClass} score={s.risk.score} />
+                      )}
+                    </span>
+                  </div>
+                  <Bar
+                    value={s.risk.score / 100}
+                    color={
+                      s.risk.riskClass === "critical"
+                        ? "#f87171"
+                        : s.risk.riskClass === "high"
+                          ? "#fb923c"
+                          : s.risk.riskClass === "moderate"
+                            ? "#fbbf24"
+                            : "#34d399"
+                    }
+                    label={`Risk ${s.label}`}
+                  />
                 </button>
-                <label className="ml-1 flex items-center gap-1 text-[10px] text-mute"><input type="checkbox" checked={cmp.includes(s.service)} onChange={(e) => setCmp((c) => (e.target.checked ? [...c, s.service].slice(-4) : c.filter((x) => x !== s.service)))} /> compare</label>
+                <label className="ml-1 flex items-center gap-1 text-xs text-mute">
+                  <input
+                    type="checkbox"
+                    aria-label={"Compare " + s.label}
+                    checked={cmp.includes(s.service)}
+                    onChange={(e) =>
+                      setCmp((c) => (e.target.checked ? [...c, s.service].slice(-4) : c.filter((x) => x !== s.service)))
+                    }
+                  />{" "}
+                  compare
+                </label>
               </li>
             ))}
           </ul>
         </Card>
         <div className="space-y-4 xl:col-span-2">
-          <Card title={`Risk trend${cmp.length > 1 ? " — comparison" : ` — ${cur?.label}`}`} subtitle="Observed risk at each completed window (computed from data available at that time). Forecast estimates are shown below.">
-            <RiskTimelineChart data={data} asOf={a.asOfMs} high={a.system.thresholds?.high ?? 50} critical={a.system.thresholds?.critical ?? 75} lines={lines} height={230} />
+          {cur && !cmp.length && (
+            <div className="grid gap-3 sm:grid-cols-3">
+              {[
+                ["Risk score", cur.status === "unknown" ? "Unavailable" : cur.risk.score.toFixed(0) + " / 100"],
+                [
+                  "Calibrated probability",
+                  cur.risk.failureProbability == null ? "Unavailable" : pctf(cur.risk.failureProbability),
+                ],
+                ["Data sufficiency", cur.risk.dataSufficiency],
+              ].map(([label, value]) => (
+                <div className="surface p-4" key={label}>
+                  <div className="text-xs text-mute">{label}</div>
+                  <b className="text-lg capitalize">{value}</b>
+                </div>
+              ))}
+            </div>
+          )}
+          <Card
+            title={`Risk trend${cmp.length ? " — " + cmp.join(", ") : ` — ${cur?.label}`}`}
+            subtitle="Observed risk at each completed window (computed from data available at that time). Forecast estimates are shown below."
+          >
+            <RiskTimelineChart
+              data={data}
+              asOf={a.asOfMs}
+              high={a.system.thresholds?.high ?? 50}
+              critical={a.system.thresholds?.critical ?? 75}
+              lines={lines}
+              height={230}
+            />
           </Card>
           {cur && (
-            <Card title={`Why ${cur.label} scored ${cur.risk.score.toFixed(1)} (${cur.risk.riskClass})`} subtitle={`Evidence strength ${cur.risk.evidenceStrength}/100 · calibrated P(incident) ${cur.risk.failureProbability != null ? pctf(cur.risk.failureProbability, 1) : "n/a"} · sufficiency: ${cur.risk.dataSufficiency}`}>
-              {cur.risk.factors.length ? <FactorBars factors={cur.risk.factors} /> : <Empty title="No risk estimate" hint={cur.risk.notes.join(" ")} />}
-              {cur.risk.notes.length > 0 && cur.risk.factors.length > 0 && <ul className="mt-2 list-disc pl-5 text-[11px] text-amber-300">{cur.risk.notes.map((n) => <li key={n}>{n}</li>)}</ul>}
-              <div className="mt-2 grid gap-1 text-[11px] text-mute sm:grid-cols-2">
-                <div>SLO availability proxy: <b className="text-ink">{cur.slo.availability ?? "n/a"}%</b> (target {cur.slo.availabilityTarget}%) · remaining budget: <b className="text-ink">{cur.slo.errorBudgetRemainingPct ?? "n/a"}%</b></div>
-                <div>Burn rates: 5m <b className="text-ink">{cur.slo.fastBurnRate5m ?? "n/a"}×</b> · 1h <b className="text-ink">{cur.slo.slowBurnRate1h ?? "n/a"}×</b> ({cur.slo.burnAlert.replace("_", " ")})</div>
-                <div>Business impact score: <b className="text-ink">{cur.businessImpact?.impactScore ?? "n/a"}/100</b> ({cur.businessImpact?.dependentCount ?? 0} transitive dependents)</div>
-                <div>ML calibration: <b className="text-ink">{cur.risk.probabilityCalibration?.modelVersion ?? "n/a"}</b> · Brier {cur.risk.probabilityCalibration?.brierScore ?? "n/a"} · ECE {cur.risk.probabilityCalibration?.ece ?? "n/a"}{cur.risk.probabilityCalibration && !cur.risk.probabilityCalibration.calibrated && cur.risk.probabilityCalibration.suppressionReason ? ` · suppressed (${cur.risk.probabilityCalibration.suppressionReason})` : ""}</div>
-              </div>
-            </Card>
+            <details className="fold">
+              <summary>Why this prediction? · {cur.label}</summary>
+              <Card
+                title={`Why ${cur.label} scored ${cur.risk.score.toFixed(1)} (${cur.risk.riskClass})`}
+                subtitle={`Evidence strength ${cur.risk.evidenceStrength}/100 · calibrated P(incident) ${cur.risk.failureProbability != null ? pctf(cur.risk.failureProbability, 1) : "n/a"} · sufficiency: ${cur.risk.dataSufficiency}`}
+              >
+                {cur.risk.factors.length ? (
+                  <FactorBars factors={cur.risk.factors} />
+                ) : (
+                  <Empty title="No risk estimate" hint={cur.risk.notes.join(" ")} />
+                )}
+                {cur.risk.notes.length > 0 && cur.risk.factors.length > 0 && (
+                  <ul className="mt-2 list-disc pl-5 text-xs text-amber-300">
+                    {cur.risk.notes.map((n) => (
+                      <li key={n}>{n}</li>
+                    ))}
+                  </ul>
+                )}
+                <div className="mt-2 grid gap-1 text-xs text-mute sm:grid-cols-2">
+                  <div>
+                    SLO availability proxy: <b className="text-ink">{cur.slo.availability ?? "n/a"}%</b> (target{" "}
+                    {cur.slo.availabilityTarget}%) · remaining budget:{" "}
+                    <b className="text-ink">{cur.slo.errorBudgetRemainingPct ?? "n/a"}%</b>
+                  </div>
+                  <div>
+                    Burn rates: 5m <b className="text-ink">{cur.slo.fastBurnRate5m ?? "n/a"}×</b> · 1h{" "}
+                    <b className="text-ink">{cur.slo.slowBurnRate1h ?? "n/a"}×</b> ({cur.slo.burnAlert.replace("_", " ")})
+                  </div>
+                  <div>
+                    Business impact score: <b className="text-ink">{cur.businessImpact?.impactScore ?? "n/a"}/100</b> (
+                    {cur.businessImpact?.dependentCount ?? 0} transitive dependents)
+                  </div>
+                  <div>
+                    ML calibration: <b className="text-ink">{cur.risk.probabilityCalibration?.modelVersion ?? "n/a"}</b> ·
+                    Brier {cur.risk.probabilityCalibration?.brierScore ?? "n/a"} · ECE{" "}
+                    {cur.risk.probabilityCalibration?.ece ?? "n/a"}
+                    {cur.risk.probabilityCalibration &&
+                    !cur.risk.probabilityCalibration.calibrated &&
+                    cur.risk.probabilityCalibration.suppressionReason
+                      ? ` · suppressed (${cur.risk.probabilityCalibration.suppressionReason})`
+                      : ""}
+                  </div>
+                </div>
+              </Card>
+            </details>
           )}
         </div>
       </div>
-      <Card title={`Forecasts for ${cur?.label ?? ""}`} subtitle="Threshold-crossing estimates from robust trend extrapolation. Reaching a threshold is not the same as an outage.">
+      <Card
+        title={`Forecasts for ${cur?.label ?? ""}`}
+        subtitle="Threshold-crossing estimates from robust trend extrapolation. Reaching a threshold is not the same as an outage."
+      >
         {preds.length ? (
-          <div className="grid gap-4 lg:grid-cols-2">
-            {preds.map((p) => (
-              <div key={p.id} className="rounded border border-line bg-panel2 p-2.5 text-[12px]">
-                <div className="flex items-center justify-between"><b>{p.category}</b><span className={p.status === "forecast" ? "text-violet-300" : p.status === "threshold_crossed" ? "text-red-300" : "text-amber-300"}>{p.status.replace(/_/g, " ")}</span></div>
-                {p.status === "forecast" || p.status === "threshold_crossed" ? <ForecastChart series={p.series} projection={p.projection} threshold={p.threshold} label={p.metric.replace(/_/g, " ")} asOf={a.asOfMs} height={190} /> : <p className="my-2 rounded border border-amber-500/30 bg-amber-500/10 p-2 text-amber-200">Estimate suppressed: {p.uncertainty}</p>}
-                <p>{p.status === "forecast" && p.etaWindow ? <>Estimated window <b>{fmtTime(p.etaWindow.fromMs)}–{fmtTime(p.etaWindow.toMs)} UTC</b> ({p.withinHorizon ? `within the ${p.horizonMinutes}-min horizon` : `beyond the ${p.horizonMinutes}-min horizon`})</> : null}</p>
+          <div className="space-y-4">
+            <div className="switches">
+              {preds.map((p) => (
+                <button key={p.id} aria-pressed={p.id === selected.id} onClick={() => setForecast(p.id)}>
+                  {p.category} · {p.status.replaceAll("_", " ")}
+                </button>
+              ))}
+            </div>
+            {[selected].map((p) => (
+              <div key={p.id} className="rounded border border-line bg-panel2 p-2.5 text-sm">
+                <div className="flex items-center justify-between">
+                  <b>{p.category}</b>
+                  <span
+                    className={
+                      p.status === "forecast"
+                        ? "text-violet-300"
+                        : p.status === "threshold_crossed"
+                          ? "text-red-300"
+                          : "text-amber-300"
+                    }
+                  >
+                    {p.status.replace(/_/g, " ")}
+                  </span>
+                </div>
+                {p.status === "forecast" || p.status === "threshold_crossed" ? (
+                  <ForecastChart
+                    series={p.series}
+                    projection={p.projection}
+                    threshold={p.threshold}
+                    label={p.metric.replace(/_/g, " ")}
+                    asOf={a.asOfMs}
+                    height={190}
+                  />
+                ) : (
+                  <p className="my-2 rounded border border-amber-500/30 bg-amber-500/10 p-2 text-amber-200">
+                    Estimate suppressed: {p.uncertainty}
+                  </p>
+                )}
+                <p>
+                  {p.status === "forecast" && p.etaWindow ? (
+                    <>
+                      Estimated window{" "}
+                      <b>
+                        {fmtTime(p.etaWindow.fromMs)}–{fmtTime(p.etaWindow.toMs)} UTC
+                      </b>{" "}
+                      (
+                      {p.withinHorizon
+                        ? `within the ${p.horizonMinutes}-min horizon`
+                        : `beyond the ${p.horizonMinutes}-min horizon`}
+                      )
+                    </>
+                  ) : null}
+                </p>
                 <p className="text-mute">{p.uncertainty}</p>
-                <p className="mt-1 text-[11px] text-mute">Method: {p.method}. Data sufficiency: {p.dataSufficiency}. Current {p.current != null ? p.current.toFixed(2) : "n/a"} / limit {p.threshold}.</p>
-                <ul className="mt-1 list-disc pl-4 text-[11px] text-mute">{p.contributingFactors.map((f) => <li key={f}>{f}</li>)}</ul>
-                <div className="mt-1 flex flex-wrap gap-1">{p.evidenceIds.slice(0, 4).map((e) => <EvidenceChip key={e} id={e} />)}</div>
+                <p className="mt-1 text-xs text-mute">
+                  Method: {p.method}. Data sufficiency: {p.dataSufficiency}. Current{" "}
+                  {p.current != null ? p.current.toFixed(2) : "n/a"} / limit {p.threshold}.
+                </p>
+                <ul className="mt-1 list-disc pl-4 text-xs text-mute">
+                  {p.contributingFactors.map((f) => (
+                    <li key={f}>{f}</li>
+                  ))}
+                </ul>
+                <div className="mt-1 flex flex-wrap gap-1">
+                  {p.evidenceIds.slice(0, 4).map((e) => (
+                    <EvidenceChip key={e} id={e} />
+                  ))}
+                </div>
               </div>
             ))}
           </div>
-        ) : <Empty title="No forecast for this service" hint="Forecasts are produced only when a metric is trending toward its limit with enough contiguous, stable data." />}
+        ) : (
+          <Empty
+            title="No forecast for this service"
+            hint="Forecasts are produced only when a metric is trending toward its limit with enough contiguous, stable data."
+          />
+        )}
       </Card>
       <Card title="All current forecasts & predicted incident categories">
-        <div className="overflow-x-auto"><table className="w-full min-w-[800px] text-left text-[12px]"><thead className="text-[11px] uppercase tracking-wide text-mute"><tr><th className="py-1">Service</th><th>Category</th><th>Status</th><th>Risk</th><th>Est. window (UTC)</th><th>Within {eff} min</th><th>Sufficiency</th></tr></thead><tbody>
-          {a.predictions.map((p) => <tr key={p.id} className="border-t border-line"><td className="py-1">{p.service}</td><td>{p.category}</td><td>{p.status.replace(/_/g, " ")}</td><td><RiskBadge cls={p.riskClass} score={p.riskScore} /></td><td className="tabnum">{p.etaWindow ? `${fmtTime(p.etaWindow.fromMs)}–${fmtTime(p.etaWindow.toMs)}` : "—"}</td><td>{p.withinHorizon ? "yes" : "no"}</td><td>{p.dataSufficiency}</td></tr>)}
-          {!a.predictions.length && <tr><td colSpan={7} className="py-3 text-center text-mute">No forecasts at this analysis time.</td></tr>}
-        </tbody></table></div>
+        <div className="overflow-x-auto">
+          <table className="w-full min-w-[800px] text-left text-sm">
+            <thead className="text-xs uppercase tracking-wide text-mute">
+              <tr>
+                <th className="py-1">Service</th>
+                <th>Category</th>
+                <th>Status</th>
+                <th>Risk</th>
+                <th>Est. window (UTC)</th>
+                <th>Within {eff} min</th>
+                <th>Sufficiency</th>
+              </tr>
+            </thead>
+            <tbody>
+              {a.predictions.map((p) => (
+                <tr key={p.id} className="border-t border-line">
+                  <td className="py-1">{p.service}</td>
+                  <td>{p.category}</td>
+                  <td>{p.status.replace(/_/g, " ")}</td>
+                  <td>
+                    <RiskBadge cls={p.riskClass} score={p.riskScore} />
+                  </td>
+                  <td className="tabnum">
+                    {p.etaWindow ? `${fmtTime(p.etaWindow.fromMs)}–${fmtTime(p.etaWindow.toMs)}` : "—"}
+                  </td>
+                  <td>{p.withinHorizon ? "yes" : "no"}</td>
+                  <td>{p.dataSufficiency}</td>
+                </tr>
+              ))}
+              {!a.predictions.length && (
+                <tr>
+                  <td colSpan={7} className="py-3 text-center text-mute">
+                    No forecasts at this analysis time.
+                  </td>
+                </tr>
+              )}
+            </tbody>
+          </table>
+        </div>
       </Card>
-      <Card title="Forecast methodology">
-        <ul className="list-disc space-y-1 pl-5 text-[12px] text-mute">
-          <li><b>Risk score</b> = Σ weight × factor (anomaly severity, deterioration trend, persistence, dependency impact, error/latency pressure, failure-signature similarity), normalised to 0–100. Weights are configurable illustrative starting values, not validated constants (Settings).</li>
-          <li><b>Forecast</b>: Theil-Sen robust slope over the trailing contiguous windows; ETA = (limit − current) / slope; the band uses residual conformal uncertainty intervals around the median pairwise trend. Estimates are suppressed if data is insufficient or the trend is not monotonic (consistency &lt; 70%).</li>
-          <li>Limits: memory/disk ≥ 93%, pool ≥ 95%, CPU ≥ 95%, queue ≥ 3500, latency ≥ 2× SLO, error rate ≥ 15% (service SLOs are configurable). Shared with anomaly severity levels.</li>
-          <li><b>Calibrated failure probability</b>: trained via L2-regularized Logistic Regression + chronological Platt Scaling (distinct from the 0–100 heuristic risk score). Evaluates Brier score and ECE on held-out scenarios/splits.</li>
-        </ul>
-      </Card>
+      <details className="fold">
+        <summary>Forecast methodology</summary>
+        <Card title="Forecast methodology">
+          <ul className="list-disc space-y-1 pl-5 text-sm text-mute">
+            <li>
+              <b>Risk score</b> = Σ weight × factor (anomaly severity, deterioration trend, persistence, dependency impact,
+              error/latency pressure, failure-signature similarity), normalised to 0–100. Weights are configurable
+              illustrative starting values, not validated constants (Settings).
+            </li>
+            <li>
+              <b>Forecast</b>: Theil-Sen robust slope over the trailing contiguous windows; ETA = (limit − current) / slope;
+              the band uses residual conformal uncertainty intervals around the median pairwise trend. Estimates are
+              suppressed if data is insufficient or the trend is not monotonic (consistency &lt; 70%).
+            </li>
+            <li>
+              Limits: memory/disk ≥ 93%, pool ≥ 95%, CPU ≥ 95%, queue ≥ 3500, latency ≥ 2× SLO, error rate ≥ 15% (service
+              SLOs are configurable). Shared with anomaly severity levels.
+            </li>
+            <li>
+              <b>Calibrated failure probability</b>: trained via L2-regularized Logistic Regression + chronological Platt
+              Scaling (distinct from the 0–100 heuristic risk score). Evaluates Brier score and ECE on held-out
+              scenarios/splits.
+            </li>
+          </ul>
+        </Card>
+      </details>
     </div>
   );
 }

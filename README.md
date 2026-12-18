@@ -44,6 +44,8 @@ LogPulse AI turns multi-service production logs and embedded telemetry into corr
 ### Local Development
 ```bash
 npm ci
+# Clean checkouts require Python 3, curl and upstream network access.
+node scripts/fetch-loghub.mjs --fetch
 node scripts/fetch-loghub.mjs --verify
 npm run dev
 ```

@@ -6,8 +6,9 @@
  * Usage:
  *   node scripts/fetch-loghub.mjs --verify   # Verify bundled datasets & checksums offline
  *   node scripts/fetch-loghub.mjs --write-manifest
- *   node scripts/fetch-loghub.mjs --fetch    # Re-fetch from upstream GitHub/Zenodo sources
+ *   node scripts/fetch-loghub.mjs --fetch    # Restore missing logs from upstream GitHub/Zenodo sources
  */
+import {execFileSync} from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
@@ -105,16 +106,7 @@ if (mode === "--verify") {
 }
 
 if (mode === "--fetch") {
-  fs.mkdirSync(DATA_DIR, { recursive: true });
-  for (const name of ["HDFS_2k.log", "BGL_2k.log", "OpenStack_2k.log"]) {
-    const meta = SOURCES[name];
-    const res = await fetch(meta.url, { headers: meta.headers });
-    if (!res.ok) throw new Error(`Failed fetching ${name}: HTTP ${res.status}`);
-    const buf = Buffer.from(await res.arrayBuffer());
-    fs.writeFileSync(path.join(DATA_DIR, name), buf);
-    console.log(`Fetched ${name} (${buf.length} bytes)`);
-  }
-  console.log("For HDFS_2k_anomaly_label.csv, BGL_2005-06-08.log, and OpenStack_abnormal.log, extract from Zenodo 8196385 / loglizer and run --verify.");
+  execFileSync("python3", [path.join(import.meta.dirname,"provision-loghub.py")], {stdio:"inherit"});
   process.exit(0);
 }
 

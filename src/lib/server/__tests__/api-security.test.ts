@@ -126,6 +126,40 @@ describe("Enterprise API, Auth, RBAC, Multi-Tenancy, Audit & Security", () => {
     expect((await callApi("retention/purge", { method: "POST", token: adminTok })).status).toBe(200);
   });
 
+  it("persists the incident lifecycle and serves investigation exports", async () => {
+    const token = await loginAs("sre");
+    const query = "dataset=demo-memory-leak";
+    const response = await callApi("analysis?" + query, { token });
+    const incident = (response.json!.incidents as { id: string }[])[0];
+    const path = `incidents/${incident.id}?${query}`;
+    const rec = (response.json!.recommendations as { id: string; incidentId: string }[]).find(r => r.incidentId === incident.id)!;
+    for (const body of [
+      { status: "investigating", owner: "Priya (SRE on-call)", note: "Investigating resource pressure" },
+      { approveRec: { id: rec.id, status: "approved" } },
+      { status: "mitigated" }, { status: "resolved" },
+    ]) {
+      const result = await callApi(path, { token, method: "PATCH", body });
+      expect(result.status).toBe(200);
+      if (body.status) expect(result.json!.workflow).toMatchObject({ status: body.status });
+    }
+    const saved = await callApi(path, { token });
+    expect(saved.json!.workflow).toMatchObject({
+      owner: "Priya (SRE on-call)", status: "resolved",
+      notes: [{ text: "Investigating resource pressure" }],
+      approvals: { [rec.id]: { status: "approved" } },
+    });
+    for (const type of ["anomalies", "predictions", "recommendations", "logs", "incident"]) {
+      const file = await callApi(`export?${query}&type=${type}&id=${incident.id}`, { token });
+      expect(file.status).toBe(200);
+      expect(file.text.length).toBeGreaterThan(10);
+    }
+    const logs = await callApi(`logs?${query}&severity=error`, { token });
+    const errors = logs.json!.items as { severity: string }[];
+    expect(errors.length).toBeGreaterThan(0);
+    expect(errors.every(row => row.severity === "error")).toBe(true);
+    expect((await callApi("replay/score?" + query, { token })).status).toBe(200);
+  });
+
   it("enforces strict multi-tenant organization isolation", async () => {
     const defaultAdmin = await loginAs("admin");
     const sandboxAdmin = await loginAs("sandbox");

@@ -81,13 +81,21 @@ export function AppProvider({ children }: { children: ReactNode }) {
     let active = true;
     queueMicrotask(() => {
       if (!active) return;
-      const t = (localStorage.getItem("lp-theme") as "dark" | "light") || "dark";
+      const t =
+        (localStorage.getItem("lp-theme") as "dark" | "light") ||
+        (window.matchMedia("(prefers-color-scheme: light)").matches ? "light" : "dark");
       setTheme(t);
       document.documentElement.dataset.theme = t;
       const saved = localStorage.getItem("lp-dataset");
       if (saved) setDatasetIdState(saved);
     });
-    api<{ authenticated: boolean; user: AuthUser | null; org?: OrganizationRecord | null; demoAuthEnabled: boolean; oidcEnabled: boolean }>("/api/v1/auth/me")
+    api<{
+      authenticated: boolean;
+      user: AuthUser | null;
+      org?: OrganizationRecord | null;
+      demoAuthEnabled: boolean;
+      oidcEnabled: boolean;
+    }>("/api/v1/auth/me")
       .then((me) => {
         if (!active) return;
         setDemoAuthEnabled(me.demoAuthEnabled);
@@ -95,9 +103,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
         setUser(me.user);
         setOrg(me.org ?? null);
       })
-      .catch((e) => { if (active) setError(e.message); })
-      .finally(() => { if (active) setAuthChecked(true); });
-    return () => { active = false; };
+      .catch((e) => {
+        if (active) setError(e.message);
+      })
+      .finally(() => {
+        if (active) setAuthChecked(true);
+      });
+    return () => {
+      active = false;
+    };
   }, []);
 
   // Load datasets whenever authenticated user/org changes
@@ -105,9 +119,15 @@ export function AppProvider({ children }: { children: ReactNode }) {
     if (!authChecked || !user) return;
     let active = true;
     api<{ items: DatasetSummary[] }>("/api/v1/datasets")
-      .then((d) => { if (active) setDatasets(d.items); })
-      .catch((e) => { if (active) setError(e.message); });
-    return () => { active = false; };
+      .then((d) => {
+        if (active) setDatasets(d.items);
+      })
+      .catch((e) => {
+        if (active) setError(e.message);
+      });
+    return () => {
+      active = false;
+    };
   }, [authChecked, user]);
 
   const login = useCallback(async (email: string, password: string) => {
@@ -115,7 +135,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       method: "POST",
       body: JSON.stringify({ email, password }),
     });
-    const me = await api<{ authenticated: boolean; user: AuthUser | null; org?: OrganizationRecord | null }>("/api/v1/auth/me");
+    const me = await api<{ authenticated: boolean; user: AuthUser | null; org?: OrganizationRecord | null }>(
+      "/api/v1/auth/me",
+    );
     setUser(me.user);
     setOrg(me.org ?? null);
     setError(null);
@@ -127,7 +149,9 @@ export function AppProvider({ children }: { children: ReactNode }) {
       method: "POST",
       body: JSON.stringify({ role }),
     });
-    const me = await api<{ authenticated: boolean; user: AuthUser | null; org?: OrganizationRecord | null }>("/api/v1/auth/me");
+    const me = await api<{ authenticated: boolean; user: AuthUser | null; org?: OrganizationRecord | null }>(
+      "/api/v1/auth/me",
+    );
     setUser(me.user);
     setOrg(me.org ?? null);
     setError(null);
@@ -135,26 +159,41 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const logout = useCallback(async () => {
-    await api("/api/v1/auth/logout", { method: "POST" }).catch(() => {});
+    try {
+      await api("/api/v1/auth/logout", { method: "POST" });
+    } catch {
+      setError("Sign-out failed. Please retry from the account menu.");
+      return;
+    }
+    openEvidence(null);
     setUser(null);
     setOrg(null);
     setAnalysis(null);
     setDatasets([]);
   }, []);
 
-  const setDatasetId = useCallback((id: string) => {
-    setDatasetIdState(id);
-    localStorage.setItem("lp-dataset", id);
-    setAsOf("default");
-    setReplayActive(false);
-  }, []);
+  const setDatasetId = useCallback(
+    (id: string) => {
+      if (id !== datasetId) {
+        openEvidence(null);
+        setAnalysis(null);
+      }
+      setDatasetIdState(id);
+      localStorage.setItem("lp-dataset", id);
+      setAsOf("default");
+      setReplayActive(false);
+    },
+    [datasetId],
+  );
 
   useEffect(() => {
     if (!authChecked || !user) return;
     abort.current?.abort();
     const ac = new AbortController();
     abort.current = ac;
-    queueMicrotask(() => { if (!ac.signal.aborted) setLoading(true); });
+    queueMicrotask(() => {
+      if (!ac.signal.aborted) setLoading(true);
+    });
     const q = new URLSearchParams({ dataset: datasetId });
     if (asOfMode === "end") q.set("asOf", "end");
     else if (typeof asOfMode === "number") q.set("asOf", String(asOfMode));
@@ -162,7 +201,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     fetch(`/api/v1/analysis?${q}`, { signal: ac.signal })
       .then(async (r) => {
         const d = await r.json();
+        if (ac.signal.aborted) return;
         if (r.status === 401) {
+          openEvidence(null);
+          setAnalysis(null);
+          setDatasets([]);
+          setOrg(null);
           setUser(null);
           return;
         }
@@ -189,9 +233,12 @@ export function AppProvider({ children }: { children: ReactNode }) {
     setLoading(true);
     try {
       await api(`/api/v1/analysis/runs?dataset=${encodeURIComponent(datasetId)}`, { method: "POST" });
-    } finally {
-      refresh();
+    } catch (e) {
+      setError((e as Error).message);
+      setLoading(false);
+      return;
     }
+    refresh();
   }, [datasetId, refresh]);
   const toggleTheme = useCallback(() => {
     const t = theme === "dark" ? "light" : "dark";
@@ -214,12 +261,63 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const role = user?.role ?? null;
   const value = useMemo(
     () => ({
-      user, org, role, authChecked, demoAuthEnabled, oidcEnabled, login, demoLogin, logout,
-      datasets, datasetId, setDatasetId, asOfMode, setAsOf, horizon, setHorizon,
-      analysis, loading, error, refresh, rerun, reloadDatasets, theme, toggleTheme,
-      replayActive, setReplayActive, evidenceId, openEvidence, url,
+      user,
+      org,
+      role,
+      authChecked,
+      demoAuthEnabled,
+      oidcEnabled,
+      login,
+      demoLogin,
+      logout,
+      datasets,
+      datasetId,
+      setDatasetId,
+      asOfMode,
+      setAsOf,
+      horizon,
+      setHorizon,
+      analysis,
+      loading,
+      error,
+      refresh,
+      rerun,
+      reloadDatasets,
+      theme,
+      toggleTheme,
+      replayActive,
+      setReplayActive,
+      evidenceId,
+      openEvidence,
+      url,
     }),
-    [user, org, role, authChecked, demoAuthEnabled, oidcEnabled, login, demoLogin, logout, datasets, datasetId, setDatasetId, asOfMode, horizon, analysis, loading, error, refresh, rerun, reloadDatasets, theme, toggleTheme, replayActive, evidenceId, url],
+    [
+      user,
+      org,
+      role,
+      authChecked,
+      demoAuthEnabled,
+      oidcEnabled,
+      login,
+      demoLogin,
+      logout,
+      datasets,
+      datasetId,
+      setDatasetId,
+      asOfMode,
+      horizon,
+      analysis,
+      loading,
+      error,
+      refresh,
+      rerun,
+      reloadDatasets,
+      theme,
+      toggleTheme,
+      replayActive,
+      evidenceId,
+      url,
+    ],
   );
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>;
 }

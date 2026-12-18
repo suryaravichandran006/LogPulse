@@ -1,8 +1,35 @@
 "use client";
+import { Drawer } from "./Drawer";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
-import { useEffect, useState, type ReactNode } from "react";
-import { Activity, Bell, BookOpenCheck, Bot, Cpu, Database, FlaskConical, Gauge, GitBranch, KeyRound, LogOut, Menu, Moon, Network, PlayCircle, ScrollText, Search, Settings, ShieldCheck, Siren, Sun, TrendingUp, X } from "lucide-react";
+import { useEffect, useState, useRef, Fragment, type ReactNode } from "react";
+import {
+  Activity,
+  Bell,
+  Eye,
+  EyeOff,
+  PanelLeft,
+  ChevronDown,
+  Bot,
+  Cpu,
+  Database,
+  FlaskConical,
+  Gauge,
+  GitBranch,
+  KeyRound,
+  LogOut,
+  Menu,
+  Moon,
+  Network,
+  PlayCircle,
+  ScrollText,
+  Search,
+  Settings,
+  ShieldCheck,
+  Siren,
+  Sun,
+  TrendingUp,
+} from "lucide-react";
 import { AppProvider, useApp } from "./AppProvider";
 import { Btn, Card, Spinner, api, cx, fmtDT, fmtTime, SeverityBadge, inputCls } from "./ui";
 import type { Evidence, LogEvent } from "@/lib/engine/types";
@@ -23,9 +50,21 @@ const NAV = [
   { href: "/settings", label: "Settings", Icon: Settings },
 ];
 
+function Brand() {
+  return (
+    <div className="brand">
+      <span className="mark" aria-hidden />
+      <strong>
+        LogPulse <span className="text-accent">AI</span>
+      </strong>
+    </div>
+  );
+}
+
 function LoginScreen() {
   const { login, demoLogin, demoAuthEnabled, oidcEnabled } = useApp();
-  const [email, setEmail] = useState("admin@logpulse.local");
+  const [email, setEmail] = useState("");
+  const [show, setShow] = useState(false);
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
   const [err, setErr] = useState<string | null>(null);
@@ -56,134 +95,342 @@ function LoginScreen() {
   };
 
   return (
-    <div className="flex min-h-screen items-center justify-center bg-app p-4">
-      <div className="w-full max-w-xl space-y-4">
-        <div className="flex items-center gap-3">
-          <div className="grid h-10 w-10 place-items-center rounded-md bg-accent/20 text-accent"><BookOpenCheck className="h-5 w-5" /></div>
-          <div>
-            <h1 className="text-xl font-semibold">LogPulse AI</h1>
-            <p className="text-[12px] text-mute">Enterprise Predictive Incident Intelligence · RBAC & Multi-Tenant Session Sign-In</p>
-          </div>
+    <main className="login">
+      <section className="identity">
+        <Brand />
+        <div>
+          <h2>
+            See incidents
+            <br />
+            before they happen.
+          </h2>
+          <p>Predictive intelligence for resilient infrastructure.</p>
         </div>
-        <Card title="Sign in with organization credentials">
-          <form className="space-y-3" onSubmit={submit}>
-            {err && <div className="rounded border border-red-500/40 bg-red-500/10 p-2 text-[12px] text-red-200" role="alert">{err}</div>}
-            <label className="block text-[12px]">
+        <svg aria-hidden viewBox="0 0 640 220">
+          {Array.from({ length: 26 }, (_, i) => (
+            <path
+              key={i}
+              d={`M0 ${96 + i * 3} Q 90 ${60 + i * 6} 172 117 T265 ${88 + i * 3} L314 ${12 + i * 5} L365 ${203 - i * 3} L408 ${69 + i * 2} Q470 ${160 - i * 4} 640 ${65 + i * 4}`}
+              stroke="currentColor"
+              fill="none"
+              opacity={0.85 - i * 0.027}
+            />
+          ))}
+        </svg>
+      </section>
+      <div className="login-body">
+        <div className="w-full max-w-sm space-y-6">
+          <div className="lg:hidden">
+            <Brand />
+          </div>
+          <div>
+            <h1 className="text-3xl font-semibold tracking-tight">Sign in</h1>
+            <p className="mt-2 text-mute">Use your organization account to access LogPulse.</p>
+          </div>
+          <form className="space-y-5" onSubmit={submit}>
+            {err && (
+              <div className="rounded border border-red-500/40 bg-red-500/10 p-2 text-sm text-red-200" role="alert">
+                {err}
+              </div>
+            )}
+            <label className="block text-sm">
               <span className="text-mute">Email</span>
-              <input className={cx(inputCls, "mt-0.5 w-full")} type="email" value={email} onChange={(e) => setEmail(e.target.value)} required aria-label="Email" />
+              <input
+                className={cx(inputCls, "mt-0.5 w-full")}
+                type="email"
+                placeholder="you@company.com"
+                autoComplete="username"
+                value={email}
+                onChange={(e) => setEmail(e.target.value)}
+                required
+                aria-label="Email"
+              />
             </label>
-            <label className="block text-[12px]">
-              <span className="text-mute">Password</span>
-              <input className={cx(inputCls, "mt-0.5 w-full")} type="password" value={password} onChange={(e) => setPassword(e.target.value)} required aria-label="Password" placeholder="Enter password" />
-            </label>
+            <div className="block text-sm">
+              <label htmlFor="lp-password" className="text-mute">
+                Password
+              </label>
+              <span className="relative block">
+                <input
+                  className={cx(inputCls, "mt-0.5 w-full pr-12")}
+                  type={show ? "text" : "password"}
+                  autoComplete="current-password"
+                  value={password}
+                  onChange={(e) => setPassword(e.target.value)}
+                  required
+                  aria-label="Password"
+                  placeholder="Enter password"
+                  id="lp-password"
+                />
+                <button
+                  className="absolute right-3 top-3"
+                  type="button"
+                  onClick={() => setShow(!show)}
+                  aria-label={show ? "Hide password" : "Show password"}
+                >
+                  {show ? <EyeOff size={18} /> : <Eye size={18} />}
+                </button>
+              </span>
+            </div>
             <div className="flex flex-wrap items-center gap-2">
-              <Btn type="submit" variant="primary" disabled={busy}><KeyRound className="h-3.5 w-3.5" /> Sign in</Btn>
-              {oidcEnabled && (
-                <Btn type="button" onClick={() => { window.location.assign(`${window.location.origin}/api/v1/auth/oidc/start`); }}><ShieldCheck className="h-3.5 w-3.5" /> Sign in with SSO (OIDC)</Btn>
-              )}
+              <Btn className="w-full" type="submit" variant="primary" disabled={busy}>
+                <KeyRound className="h-3.5 w-3.5" /> {busy ? "Signing in…" : "Sign in"}
+              </Btn>
             </div>
           </form>
-        </Card>
-        {demoAuthEnabled && (
-          <Card title="Demo role quick sign-in (RBAC & tenant isolation)" subtitle="Available because LOGPULSE_AUTH_MODE=demo. Disabled in enforced production mode.">
-            <div className="grid gap-2 sm:grid-cols-2">
-              {([
-                ["admin", "Admin (org-default)", "Full settings, RBAC, audit & retention"],
-                ["sre", "SRE (org-default)", "Workflow, approvals & simulations"],
-                ["analyst", "Analyst (org-default)", "Upload, advisor, evaluation & notes"],
-                ["viewer", "Viewer (org-default)", "Read-only dashboards & exports"],
-                ["sandbox", "Sandbox Admin (org-sandbox)", "Isolated secondary tenant org"],
-              ] as const).map(([r, label, desc]) => (
-                <button key={r} disabled={busy} onClick={() => quick(r)} className="rounded border border-line bg-panel2 p-2 text-left text-[12px] hover:border-accent">
-                  <div className="font-medium text-accent">{label}</div>
-                  <div className="text-[11px] text-mute">{desc}</div>
-                </button>
-              ))}
-            </div>
-          </Card>
-        )}
+          {oidcEnabled && (
+            <form action="/api/v1/auth/oidc/start" method="get">
+              <Btn type="submit" className="w-full" disabled={busy}>
+                <ShieldCheck size={16} /> Sign in with SSO (OIDC)
+              </Btn>
+            </form>
+          )}
+          {demoAuthEnabled && (
+            <Card
+              title="Demo role quick sign-in (RBAC & tenant isolation)"
+              subtitle="Available because LOGPULSE_AUTH_MODE=demo. Disabled in enforced production mode."
+            >
+              <div className="grid gap-2 sm:grid-cols-2">
+                {(
+                  [
+                    ["admin", "Admin (org-default)", "Full settings, RBAC, audit & retention"],
+                    ["sre", "SRE (org-default)", "Workflow, approvals & simulations"],
+                    ["analyst", "Analyst (org-default)", "Upload, advisor, evaluation & notes"],
+                    ["viewer", "Viewer (org-default)", "Read-only dashboards & exports"],
+                    ["sandbox", "Sandbox Admin (org-sandbox)", "Isolated secondary tenant org"],
+                  ] as const
+                ).map(([r, label, desc]) => (
+                  <button
+                    key={r}
+                    disabled={busy}
+                    onClick={() => quick(r)}
+                    className="rounded border border-line bg-panel2 p-2 text-left text-sm hover:border-accent"
+                  >
+                    <div className="font-medium text-accent">{label}</div>
+                    <div className="text-xs text-mute">{desc}</div>
+                  </button>
+                ))}
+              </div>
+            </Card>
+          )}
+        </div>
       </div>
-    </div>
+    </main>
   );
 }
 
-function Header({ onMenu }: { onMenu: () => void }) {
-  const { datasets, datasetId, setDatasetId, analysis, loading, error, theme, toggleTheme, replayActive, setAsOf, user, org, logout } = useApp();
+function Header({ onMenu, collapse }: { onMenu: () => void; collapse: () => void }) {
+  const {
+    datasets,
+    datasetId,
+    setDatasetId,
+    analysis,
+    loading,
+    error,
+    theme,
+    toggleTheme,
+    replayActive,
+    setAsOf,
+    user,
+    org,
+    logout,
+  } = useApp();
   const router = useRouter();
   const [q, setQ] = useState("");
+  const dialog = useRef<HTMLDialogElement>(null);
+  const toolbar = useRef<HTMLElement>(null);
+  useEffect(() => {
+    function dismiss(e: MouseEvent | KeyboardEvent) {
+      if (e instanceof KeyboardEvent && e.key !== "Escape") return;
+      toolbar.current?.querySelectorAll("details[open]").forEach((el) => {
+        if (e instanceof KeyboardEvent || !el.contains(e.target as Node)) el.removeAttribute("open");
+      });
+    }
+    document.addEventListener("click", dismiss);
+    document.addEventListener("keydown", dismiss);
+    return () => {
+      document.removeEventListener("click", dismiss);
+      document.removeEventListener("keydown", dismiss);
+    };
+  }, []);
   const ds = datasets.find((d) => d.id === datasetId);
-  const alerts = analysis ? analysis.incidents.filter((i) => i.riskScore >= 25 && i.active).length : 0;
-  const isLogHub = datasetId.startsWith("loghub-");
-  const mode = ds?.kind === "upload" ? "Uploaded dataset" : isLogHub ? "LogHub benchmark" : replayActive ? "Historical replay" : "Demo · synthetic data";
+  const alerts = analysis?.incidents.filter((i) => i.riskScore >= 25 && i.active).length ?? 0;
+  const mode = ds?.synthetic ? "Synthetic" : ds?.kind === "upload" ? "Upload" : ds ? "LogHub" : "Loading";
+  const choices = [
+    ...NAV.map((n) => ({ label: n.label, go: () => router.push(n.href) })),
+    ...(analysis?.incidents ?? []).map((i) => ({
+      label: i.id + " · " + i.title,
+      go: () => router.push("/incidents/" + i.id),
+    })),
+    ...(analysis?.services ?? []).map((s) => ({
+      label: "Service · " + s.label,
+      go: () => router.push("/predictive?service=" + encodeURIComponent(s.service)),
+    })),
+    ...datasets.map((d) => ({ label: "Dataset · " + d.name, go: () => setDatasetId(d.id) })),
+  ]
+    .filter((c) => c.label.toLowerCase().includes(q.trim().toLowerCase()))
+    .slice(0, 20);
+  if (q.trim())
+    choices.push({ label: "Search logs for “" + q + "”", go: () => router.push("/logs?q=" + encodeURIComponent(q)) });
+  useEffect(() => {
+    function key(e: KeyboardEvent) {
+      if (!document.querySelector(".drawer[open]") && (e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        dialog.current?.showModal();
+      }
+    }
+    document.addEventListener("keydown", key);
+    return () => document.removeEventListener("keydown", key);
+  }, []);
   return (
-    <header className="sticky top-0 z-30 flex flex-wrap items-center gap-2 border-b border-line bg-panel/95 px-3 py-2 backdrop-blur">
-      <button className="rounded p-1 hover:bg-panel2 lg:hidden" onClick={onMenu} aria-label="Open navigation">
-        <Menu className="h-5 w-5" />
+    <header ref={toolbar} className="toolbar">
+      <button className="lg:hidden" aria-label="Open navigation" onClick={onMenu}>
+        <Menu size={20} />
       </button>
-      <label className="flex items-center gap-1.5 text-[11px] text-mute">
+      <button className="hidden lg:block" title="Toggle sidebar" aria-label="Toggle sidebar" onClick={collapse}>
+        <PanelLeft size={18} />
+      </button>
+      <label className="flex items-center gap-1.5 text-xs text-mute">
         Dataset
-        <select className={cx(inputCls, "max-w-56")} value={datasetId} onChange={(e) => setDatasetId(e.target.value)} aria-label="Dataset selector">
+        <select
+          className={cx(inputCls, "max-w-56")}
+          value={datasetId}
+          onChange={(e) => setDatasetId(e.target.value)}
+          aria-label="Dataset selector"
+        >
           <optgroup label="Synthetic demo scenarios">
-            {datasets.filter((d) => d.kind === "demo" && d.synthetic).map((d) => (
-              <option key={d.id} value={d.id}>{d.name}</option>
-            ))}
+            {datasets
+              .filter((d) => d.kind === "demo" && d.synthetic)
+              .map((d) => (
+                <option key={d.id} value={d.id}>
+                  {d.name}
+                </option>
+              ))}
           </optgroup>
           {datasets.some((d) => d.kind === "demo" && !d.synthetic) && (
             <optgroup label="LogHub public benchmarks">
-              {datasets.filter((d) => d.kind === "demo" && !d.synthetic).map((d) => (
-                <option key={d.id} value={d.id}>{d.name}</option>
-              ))}
+              {datasets
+                .filter((d) => d.kind === "demo" && !d.synthetic)
+                .map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                  </option>
+                ))}
             </optgroup>
           )}
           {datasets.some((d) => d.kind === "upload") && (
             <optgroup label="Uploaded datasets (tenant-scoped)">
-              {datasets.filter((d) => d.kind === "upload").map((d) => (
-                <option key={d.id} value={d.id}>{d.name}</option>
-              ))}
+              {datasets
+                .filter((d) => d.kind === "upload")
+                .map((d) => (
+                  <option key={d.id} value={d.id}>
+                    {d.name}
+                  </option>
+                ))}
             </optgroup>
           )}
         </select>
       </label>
-      <span className={cx("rounded border px-2 py-0.5 text-[11px] font-medium", replayActive ? "border-violet-400/50 bg-violet-500/10 text-violet-300" : ds?.kind === "upload" || isLogHub ? "border-sky-400/50 bg-sky-500/10 text-sky-300" : "border-amber-400/50 bg-amber-500/10 text-amber-300")} title="LogPulse analyses historical telemetry only; nothing here is live production data.">
-        {mode} · historical, not live
-      </span>
-      {analysis && (
-        <div className="tabnum hidden text-[11px] text-mute md:block" title="All times UTC. The analytics only see data completed at or before this time.">
-          Analysis time <b className="text-ink">{fmtDT(analysis.asOfMs)}</b> · range {fmtTime(analysis.rangeStart)}–{fmtTime(analysis.rangeEnd)}
-          {analysis.asOfMs < analysis.rangeEnd && (
-            <button className="ml-2 rounded border border-line px-1.5 py-0.5 text-ink hover:border-accent" onClick={() => setAsOf("end")}>Jump to end</button>
+      <details className="source">
+        <summary>
+          {replayActive ? "Replay" : "Historical"} · {mode} <ChevronDown size={14} />
+        </summary>
+        <div className="popover">
+          <b>{ds?.name}</b>
+          {analysis && (
+            <>
+              <p>
+                {fmtDT(analysis.asOfMs)} · {fmtTime(analysis.rangeStart)}–{fmtTime(analysis.rangeEnd)}
+              </p>
+              <p>
+                Run {analysis.run.runId} · {analysis.run.algorithmVersion} · config {analysis.run.configVersion}
+              </p>
+              {analysis.run.limitations.map((v, i) => (
+                <p key={i}>{v}</p>
+              ))}
+              {analysis.asOfMs < analysis.rangeEnd && <Btn onClick={() => setAsOf("end")}>Jump to end</Btn>}
+            </>
           )}
         </div>
-      )}
-      <form className="ml-auto flex items-center gap-1" onSubmit={(e) => { e.preventDefault(); if (q.trim()) router.push(`/logs?q=${encodeURIComponent(q.trim())}`); }} role="search">
-        <div className="relative">
-          <Search className="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5 text-mute" aria-hidden />
-          <input className={cx(inputCls, "w-44 pl-7")} placeholder="Search logs (service:db severity:error)" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Global log search" />
-        </div>
-      </form>
-      <div className="flex items-center gap-1 text-[11px]" role="status" aria-live="polite">
-        {loading ? <span className="flex items-center gap-1 text-accent"><Activity className="pulse-dot h-3.5 w-3.5" /> Analysing…</span> : error ? <span className="text-red-300">Error</span> : <span className="text-emerald-300" title={analysis?.run.runId}>● {analysis?.run.status === "partial" ? "Partial" : "Analysis complete"}</span>}
-      </div>
-      <Link href="/incidents" className="relative rounded p-1.5 hover:bg-panel2" aria-label={`${alerts} active incident(s) with elevated risk`} title={`${alerts} active incident candidate(s) with risk ≥ 25`}>
-        <Bell className="h-4 w-4" />
-        {alerts > 0 && <span className="tabnum absolute -right-0.5 -top-0.5 rounded-full bg-red-500 px-1 text-[9px] font-bold text-white">{alerts}</span>}
-      </Link>
-      <button className="rounded p-1.5 hover:bg-panel2" onClick={toggleTheme} aria-label="Toggle light/dark theme">
-        {theme === "dark" ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+      </details>
+      <span role="status" className="text-xs text-mute">
+        {loading ? (
+          <Activity className="pulse-dot" size={18} />
+        ) : error ? (
+          "Analysis error"
+        ) : analysis?.run.status === "partial" ? (
+          "Partial results"
+        ) : (
+          analysis && <span className="hidden xl:inline">{fmtDT(analysis.asOfMs)}</span>
+        )}
+      </span>
+      <button className="search-launch ml-auto" aria-label="Search workspace" onClick={() => dialog.current?.showModal()}>
+        <Search size={17} />
+        <span className="hidden xl:inline">Search　⌘ K</span>
       </button>
-      {user && (
-        <div className="flex items-center gap-1.5 rounded border border-line bg-panel2 px-2 py-0.5 text-[11px]" title={`${user.email} · ${org?.name ?? user.orgId}`}>
-          <span className="font-medium uppercase text-accent">{user.role}</span>
-          <span className="hidden text-mute xl:inline">· {org?.slug ?? user.orgId}</span>
-          <button onClick={() => logout()} className="ml-1 rounded p-0.5 text-mute hover:text-red-300" aria-label="Sign out" title="Sign out">
-            <LogOut className="h-3.5 w-3.5" />
+      <dialog
+        ref={dialog}
+        aria-label="Search workspace"
+        onClose={() => setQ("")}
+        onKeyDown={(e) => {
+          const items = Array.from(e.currentTarget.querySelectorAll<HTMLElement>("input,button"));
+          const i = items.indexOf(document.activeElement as HTMLElement);
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            items[(i + (e.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
+          }
+          if (e.key === "Enter" && i === 0) {
+            e.preventDefault();
+            items[1]?.click();
+          }
+        }}
+      >
+        <input
+          autoFocus
+          className={inputCls + " w-full"}
+          placeholder="Find pages, incidents, services, datasets or logs"
+          aria-label="Search"
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+        />
+        {choices.map((c, i) => (
+          <button
+            key={i}
+            className="block w-full rounded-lg p-3 text-left hover:bg-panel2"
+            onClick={() => {
+              dialog.current?.close();
+              c.go();
+            }}
+          >
+            {c.label}
           </button>
+        ))}
+        <Btn onClick={() => dialog.current?.close()}>Close</Btn>
+      </dialog>
+      <Link href="/incidents" className="flex items-center gap-1" aria-label={alerts + " elevated incidents"}>
+        <Bell size={18} />
+        {alerts > 0 && <b className="text-red-300">{alerts}</b>}
+      </Link>
+      <button onClick={toggleTheme} aria-label="Toggle light/dark theme">
+        {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
+      </button>
+      <details>
+        <summary className="avatar" aria-label="Account">
+          {user?.email[0].toUpperCase()}
+        </summary>
+        <div className="popover">
+          <b>{user?.email}</b>
+          <p>
+            {org?.name} · {user?.role}
+          </p>
+          <Btn onClick={() => logout()}>
+            <LogOut size={16} /> Sign out
+          </Btn>
         </div>
-      )}
+      </details>
     </header>
   );
 }
-
 function EvidenceModal() {
   const { evidenceId, openEvidence, url } = useApp();
   const router = useRouter();
@@ -193,66 +440,136 @@ function EvidenceModal() {
     if (!evidenceId) return;
     let active = true;
     api<{ evidence: Evidence; events: LogEvent[] }>(url(`evidence/${encodeURIComponent(evidenceId)}`))
-      .then((d) => { if (active) { setData({ id: evidenceId, ...d }); setErr(null); } })
-      .catch((e) => { if (active) { setErr({ id: evidenceId, message: e.message }); setData(null); } });
-    return () => { active = false; };
+      .then((d) => {
+        if (active) {
+          setData({ id: evidenceId, ...d });
+          setErr(null);
+        }
+      })
+      .catch((e) => {
+        if (active) {
+          setErr({ id: evidenceId, message: e.message });
+          setData(null);
+        }
+      });
+    return () => {
+      active = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [evidenceId]);
   const activeData = data?.id === evidenceId ? data : null;
   const activeErr = err?.id === evidenceId ? err.message : null;
-  useEffect(() => {
-    const h = (e: KeyboardEvent) => e.key === "Escape" && openEvidence(null);
-    window.addEventListener("keydown", h);
-    return () => window.removeEventListener("keydown", h);
-  }, [openEvidence]);
   if (!evidenceId) return null;
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-black/50" onClick={() => openEvidence(null)} role="dialog" aria-modal="true" aria-label="Evidence details">
-      <div className="h-full w-full max-w-2xl overflow-y-auto border-l border-line bg-panel p-4" onClick={(e) => e.stopPropagation()}>
-        <div className="mb-3 flex items-start justify-between gap-2">
-          <div>
-            <div className="text-[11px] uppercase tracking-wide text-mute">Evidence · {activeData?.evidence.kind.replace(/_/g, " ")}</div>
-            <h2 className="text-base font-semibold">{activeData?.evidence.title ?? evidenceId}</h2>
+    <Drawer title="Evidence details" onDismiss={() => openEvidence(null)}>
+      <div className="mb-3 flex items-start justify-between gap-2">
+        <div>
+          <div className="text-xs uppercase tracking-wide text-mute">
+            Evidence · {activeData?.evidence.kind.replace(/_/g, " ")}
           </div>
-          <button onClick={() => openEvidence(null)} className="rounded p-1 hover:bg-panel2" aria-label="Close"><X className="h-4 w-4" /></button>
+          <h2 className="text-base font-semibold">{activeData?.evidence.title ?? evidenceId}</h2>
         </div>
-        {activeErr && <p className="text-red-300">{activeErr}</p>}
-        {!activeData && !activeErr && <Spinner />}
-        {activeData && (
-          <div className="space-y-3">
-            <p className="text-[13px]">{activeData.evidence.summary}</p>
-            {activeData.evidence.series && activeData.evidence.series.length > 1 && <MetricChart series={activeData.evidence.series} height={170} label={activeData.evidence.metric ?? "metric"} />}
-            <div>
-              <div className="mb-1 text-[11px] uppercase tracking-wide text-mute">Raw supporting log events ({activeData.events.length}) — secrets redacted, rendered as plain text</div>
-              {activeData.events.length === 0 && <p className="text-[12px] text-mute">No raw events attached (metric-window or forecast evidence).</p>}
-              <ul className="space-y-1">
-                {activeData.events.map((e) => (
-                  <li key={e.event_id} className="rounded border border-line bg-panel2 p-2 font-mono text-[11px]">
-                    <div className="flex flex-wrap items-center gap-2 text-mute">
-                      <span>{e.event_id}</span><span>{fmtDT(e.timestamp)}</span><span className="text-ink">{e.service_name}</span><SeverityBadge sev={e.severity === "warn" ? "medium" : e.severity === "fatal" ? "critical" : e.severity === "error" ? "high" : "info"} />
-                      {e.trace_id && <span>trace {e.trace_id.slice(0, 8)}</span>}
-                    </div>
-                    <div className="mt-1 whitespace-pre-wrap break-words">{e.message}</div>
-                  </li>
-                ))}
-              </ul>
-            </div>
-            <div className="flex gap-2">
-              <Btn onClick={() => { openEvidence(null); router.push(`/advisor?q=${encodeURIComponent(`Show evidence supporting this prediction (${activeData.evidence.title})`)}`); }}><Bot className="h-3.5 w-3.5" /> Ask advisor</Btn>
-              {activeData.events[0] && <Btn onClick={() => { openEvidence(null); router.push(`/logs?q=${encodeURIComponent(`service:${activeData.events[0].service_name}`)}`); }}><ScrollText className="h-3.5 w-3.5" /> Open in Log Explorer</Btn>}
-            </div>
-          </div>
-        )}
       </div>
-    </div>
+      {activeErr && <p className="text-red-300">{activeErr}</p>}
+      {!activeData && !activeErr && <Spinner />}
+      {activeData && (
+        <div className="space-y-3">
+          <p className="text-[13px]">{activeData.evidence.summary}</p>
+          {activeData.evidence.series && activeData.evidence.series.length > 1 && (
+            <MetricChart series={activeData.evidence.series} height={170} label={activeData.evidence.metric ?? "metric"} />
+          )}
+          <div>
+            <div className="mb-1 text-xs uppercase tracking-wide text-mute">
+              Raw supporting log events ({activeData.events.length}) — secrets redacted, rendered as plain text
+            </div>
+            {activeData.events.length === 0 && (
+              <p className="text-sm text-mute">No raw events attached (metric-window or forecast evidence).</p>
+            )}
+            <ul className="space-y-1">
+              {activeData.events.map((e) => (
+                <li key={e.event_id} className="rounded border border-line bg-panel2 p-2 font-mono text-xs">
+                  <div className="flex flex-wrap items-center gap-2 text-mute">
+                    <span>{e.event_id}</span>
+                    <span>{fmtDT(e.timestamp)}</span>
+                    <span className="text-ink">{e.service_name}</span>
+                    <SeverityBadge
+                      sev={
+                        e.severity === "warn"
+                          ? "medium"
+                          : e.severity === "fatal"
+                            ? "critical"
+                            : e.severity === "error"
+                              ? "high"
+                              : "info"
+                      }
+                    />
+                    {e.trace_id && <span>trace {e.trace_id.slice(0, 8)}</span>}
+                  </div>
+                  <div className="mt-1 whitespace-pre-wrap break-words">{e.message}</div>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <div className="flex gap-2">
+            <Btn
+              onClick={() => {
+                openEvidence(null);
+                router.push(
+                  `/advisor?q=${encodeURIComponent(`Show evidence supporting this prediction (${activeData.evidence.title})`)}`,
+                );
+              }}
+            >
+              <Bot className="h-3.5 w-3.5" /> Ask advisor
+            </Btn>
+            {activeData.events[0] && (
+              <Btn
+                onClick={() => {
+                  openEvidence(null);
+                  router.push(`/logs?q=${encodeURIComponent(`service:${activeData.events[0].service_name}`)}`);
+                }}
+              >
+                <ScrollText className="h-3.5 w-3.5" /> Open in Log Explorer
+              </Btn>
+            )}
+          </div>
+        </div>
+      )}
+    </Drawer>
   );
 }
 
 function Frame({ children }: { children: ReactNode }) {
   const pathname = usePathname();
-  const { user, authChecked, error, analysis, loading } = useApp();
+  const { user, authChecked, error, analysis, loading, refresh, datasetId } = useApp();
   const [openPath, setOpenPath] = useState<string | null>(null);
   const open = openPath === pathname;
+  const rail = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (!open) return;
+    const trigger = document.activeElement as HTMLElement | null;
+    rail.current?.querySelector("a")?.focus();
+    const desktop = matchMedia("(min-width:1024px)");
+    function reset() {
+      if (desktop.matches) setOpenPath(null);
+    }
+    desktop.addEventListener("change", reset);
+    return () => {
+      desktop.removeEventListener("change", reset);
+      trigger?.focus();
+    };
+  }, [open]);
+  const [compact, setCompact] = useState(false);
+  useEffect(() => {
+    const id = requestAnimationFrame(() => setCompact(localStorage.getItem("lp-nav") === "compact"));
+    return () => cancelAnimationFrame(id);
+  }, []);
+  useEffect(() => {
+    function escape(e: KeyboardEvent) {
+      if (e.key === "Escape") setOpenPath(null);
+    }
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, []);
 
   if (!authChecked) {
     return (
@@ -264,38 +581,67 @@ function Frame({ children }: { children: ReactNode }) {
   if (!user) return <LoginScreen />;
 
   return (
-    <div className="flex min-h-screen">
-      <aside className={cx("fixed inset-y-0 left-0 z-40 w-56 shrink-0 border-r border-line bg-panel transition-transform lg:static lg:translate-x-0", open ? "translate-x-0" : "-translate-x-full")} aria-label="Primary navigation">
-        <div className="flex items-center gap-2 border-b border-line px-3 py-3">
-          <div className="grid h-7 w-7 place-items-center rounded bg-accent/20 text-accent"><BookOpenCheck className="h-4 w-4" /></div>
-          <div>
-            <div className="text-[13px] font-semibold leading-none">LogPulse AI</div>
-            <div className="text-[10px] text-mute">Predictive incident intelligence</div>
-          </div>
-        </div>
-        <nav className="flex flex-col gap-0.5 p-2">
-          {NAV.map(({ href, label, Icon }) => {
-            const active = href === "/" ? pathname === "/" : pathname.startsWith(href);
+    <div className={cx("flex min-h-screen", compact && "compact")}>
+      <a className="sr-only focus:not-sr-only" href="#workspace">
+        Skip navigation
+      </a>
+      <aside ref={rail} className={cx("rail", open && "visible-nav")} aria-label="Primary navigation">
+        <Brand />
+        <nav>
+          {NAV.map(({ href, label, Icon }, i) => {
+            const group = (
+              { 0: "Operations", 3: "Investigation", 7: "Intelligence", 10: "Administration" } as Record<number, string>
+            )[i];
             return (
-              <Link key={href} href={href} aria-current={active ? "page" : undefined} className={cx("flex items-center gap-2 rounded px-2 py-1.5 text-[13px]", active ? "bg-accent/15 font-medium text-accent" : "text-mute hover:bg-panel2 hover:text-ink")}>
-                <Icon className="h-4 w-4" aria-hidden /> {label}
-              </Link>
+              <Fragment key={href}>
+                {group && <h2>{group}</h2>}
+                <Link
+                  href={href}
+                  aria-label={label}
+                  title={label}
+                  onClick={() => setOpenPath(null)}
+                  aria-current={pathname === href || (href !== "/" && pathname.startsWith(href + "/")) ? "page" : undefined}
+                >
+                  <Icon size={18} />
+                  <span>{label}</span>
+                </Link>
+              </Fragment>
             );
           })}
         </nav>
-        <div className="absolute inset-x-0 bottom-0 border-t border-line p-3 text-[10px] leading-snug text-mute">
-          RBAC & multi-tenant active. Advisory only — no remediation is executed automatically.
-        </div>
+        <p className="mt-auto p-3 text-xs text-mute">Advisory only · Actions require review</p>
       </aside>
-      {open && <div className="fixed inset-0 z-30 bg-black/50 lg:hidden" onClick={() => setOpenPath(null)} />}
-      <div className="flex min-w-0 flex-1 flex-col">
-        <Header onMenu={() => setOpenPath(pathname)} />
-        <main className="min-w-0 flex-1 p-4">
+      {open && (
+        <button
+          className="fixed inset-0 z-30 bg-black/50 lg:hidden"
+          onClick={() => setOpenPath(null)}
+          aria-label="Close navigation"
+        />
+      )}
+      <div inert={open} className="min-w-0 flex-1">
+        <Header
+          onMenu={() => setOpenPath(pathname)}
+          collapse={() => {
+            setCompact(!compact);
+            localStorage.setItem("lp-nav", compact ? "expanded" : "compact");
+          }}
+        />
+        <main id="workspace">
           {error && !analysis && (
-            <div className="mb-3 rounded border border-red-500/40 bg-red-500/10 p-3 text-red-200" role="alert">{error}</div>
+            <div className="mb-3 rounded border border-red-500/40 bg-red-500/10 p-3 text-red-200" role="alert">
+              {error} <Btn onClick={refresh}>Retry</Btn>
+            </div>
           )}
-          {error && analysis && <div className="mb-3 rounded border border-red-500/40 bg-red-500/10 p-2 text-[12px] text-red-200" role="alert">{error}</div>}
-          {!analysis && loading ? <Spinner label="Loading dataset and running the five-agent analysis…" /> : children}
+          {error && analysis && (
+            <div className="mb-3 rounded border border-red-500/40 bg-red-500/10 p-2 text-sm text-red-200" role="alert">
+              {error} <Btn onClick={refresh}>Retry</Btn>
+            </div>
+          )}
+          {!analysis && loading && pathname !== "/data" && pathname !== "/settings" ? (
+            <Spinner label="Loading dataset and running the five-agent analysis…" />
+          ) : (
+            <Fragment key={pathname === "/data" || pathname === "/settings" ? pathname : datasetId}>{children}</Fragment>
+          )}
         </main>
       </div>
       <EvidenceModal />

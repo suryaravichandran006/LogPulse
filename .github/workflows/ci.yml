@@ -31,6 +31,8 @@ jobs:
           cache: npm
 
       - run: npm ci
+      - name: Restore missing LogHub files from the manifest
+        run: node scripts/fetch-loghub.mjs --fetch
       - name: Verify LogHub dataset checksums
         run: node scripts/fetch-loghub.mjs --verify
       - name: Lint
