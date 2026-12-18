@@ -140,7 +140,9 @@ export default function Evaluation() {
                 <dt>Forecasts claiming crossing within horizon</dt><dd className="tabnum">{res.aggregate.forecast.issued}</dd>
                 <dt>…that actually crossed (+1 window)</dt><dd className="tabnum font-medium">{res.aggregate.forecast.hits} ({pctf(res.aggregate.forecast.hitRate, 0)})</dd>
                 <dt>Mean |actual − earliest ETA|</dt><dd className="tabnum">{fmtMin(res.aggregate.forecast.maeMin)}</dd>
+                <dt>Forecast interval empirical coverage</dt><dd className="tabnum">{pctf(res.aggregate.forecast.intervalCoverage, 0)}</dd>
                 <dt>Brier score ({cal?.protocol ?? "LOSO"})</dt><dd className="tabnum font-medium">{f(cal?.brierScore, 4)}</dd>
+                <dt>Pre-onset Brier / ECE / PR-AUC</dt><dd className="tabnum font-medium">{f(cal?.preOnsetBrierScore, 4)} / {f(cal?.preOnsetEce, 4)} / {f(cal?.preOnsetPrAuc, 4)} ({cal?.preOnsetWindows ?? 0} win)</dd>
                 <dt>Expected Calibration Error (ECE, 10 bins)</dt><dd className="tabnum font-medium">{f(cal?.ece, 4)}</dd>
                 <dt>PR-AUC (calibrated failure probability)</dt><dd className="tabnum font-medium">{f(cal?.prAuc, 4)}</dd>
                 <dt>Evaluated windows (out-of-scenario)</dt><dd className="tabnum">{cal?.evaluatedWindows ?? 0}</dd>
@@ -153,12 +155,21 @@ export default function Evaluation() {
                 {res.loghub.map((lh) => (
                   <div key={lh.id} className="rounded border border-line bg-panel2 p-3 text-[12px]">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <b>{lh.name}</b>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <b>{lh.name}</b>
+                        <span className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${lh.synthetic ? "border border-amber-500/40 bg-amber-500/10 text-amber-300" : "border border-emerald-500/40 bg-emerald-500/10 text-emerald-300"}`}>
+                          {lh.synthetic ? "Synthetic Fallback" : "Authentic LogHub"}
+                        </span>
+                      </div>
                       <span className="tabnum text-[11px] text-mute">
                         {lh.parsedRecords.toLocaleString()} events · split {lh.split.trainWindows}/{lh.split.valWindows}/{lh.split.testWindows} windows · Brier {f(lh.probabilityCalibration.brierScore, 4)} · ECE {f(lh.probabilityCalibration.ece, 4)} · PR-AUC {f(lh.probabilityCalibration.prAuc, 4)}
                         {lh.rootCauseAccuracy != null ? ` · Root-cause top-1 ${pctf(lh.rootCauseAccuracy, 0)}` : ""}
                       </span>
                     </div>
+                    <p className="mt-1 text-[11px] text-mute">
+                      Source: {lh.sourceDetail}
+                      {!lh.probabilityCalibration.calibrated && lh.probabilityCalibration.suppressionReason ? ` · Calibration suppressed: ${lh.probabilityCalibration.suppressionReason}` : ""}
+                    </p>
                     <div className="mt-2 overflow-x-auto">
                       <table className="w-full text-left text-[11px]">
                         <thead className="text-mute"><tr><th>Detector</th><th>Precision</th><th>Recall</th><th>F1</th><th>FPR</th><th>Lead (min)</th><th>TP/FP/FN/TN</th></tr></thead>

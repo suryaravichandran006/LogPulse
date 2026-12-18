@@ -262,7 +262,9 @@ export function runMlDetection(
     const feats = store.perService.get(svc)!;
     const f = feats[w];
     const errZ = getZ(store, baselines, config, svc, w, "error_rate", 0.004) ?? getZ(store, baselines, config, svc, w, "error_log_ratio", 0.03);
-    const latZ = getZ(store, baselines, config, svc, w, "response_time", 5);
+    const meanLatZ = getZ(store, baselines, config, svc, w, "response_time", 5);
+    const p95LatZ = getZ(store, baselines, config, svc, w, "p95_duration", 25);
+    const latZ = meanLatZ != null && p95LatZ != null ? Math.max(meanLatZ, p95LatZ) : (meanLatZ ?? p95LatZ);
     const memZ = getZ(store, baselines, config, svc, w, "memory_usage", 1);
     const cpuZ = getZ(store, baselines, config, svc, w, "cpu_usage", 3);
     const poolZ = getZ(store, baselines, config, svc, w, "connection_pool_usage", 2);
@@ -352,7 +354,7 @@ export function runMlDetection(
       continue;
     }
     const k = keyMap[d];
-    if (k && store.services.some((svc) => baselines.has(`${svc}|${k}`) || (d === 0 && baselines.has(`${svc}|error_log_ratio`)))) {
+    if (k && store.services.some((svc) => baselines.has(`${svc}|${k}`) || (d === 0 && baselines.has(`${svc}|error_log_ratio`)) || (d === 1 && baselines.has(`${svc}|p95_duration`)))) {
       activeDims.push(d);
     }
   }

@@ -48,7 +48,7 @@ export default function Predictive() {
         </Card>
         <div className="space-y-4 xl:col-span-2">
           <Card title={`Risk trend${cmp.length > 1 ? " — comparison" : ` — ${cur?.label}`}`} subtitle="Observed risk at each completed window (computed from data available at that time). Forecast estimates are shown below.">
-            <RiskTimelineChart data={data} asOf={a.asOfMs} high={50} critical={75} lines={lines} height={230} />
+            <RiskTimelineChart data={data} asOf={a.asOfMs} high={a.system.thresholds?.high ?? 50} critical={a.system.thresholds?.critical ?? 75} lines={lines} height={230} />
           </Card>
           {cur && (
             <Card title={`Why ${cur.label} scored ${cur.risk.score.toFixed(1)} (${cur.risk.riskClass})`} subtitle={`Evidence strength ${cur.risk.evidenceStrength}/100 · calibrated P(incident) ${cur.risk.failureProbability != null ? pctf(cur.risk.failureProbability, 1) : "n/a"} · sufficiency: ${cur.risk.dataSufficiency}`}>
@@ -58,7 +58,7 @@ export default function Predictive() {
                 <div>SLO availability proxy: <b className="text-ink">{cur.slo.availability ?? "n/a"}%</b> (target {cur.slo.availabilityTarget}%) · remaining budget: <b className="text-ink">{cur.slo.errorBudgetRemainingPct ?? "n/a"}%</b></div>
                 <div>Burn rates: 5m <b className="text-ink">{cur.slo.fastBurnRate5m ?? "n/a"}×</b> · 1h <b className="text-ink">{cur.slo.slowBurnRate1h ?? "n/a"}×</b> ({cur.slo.burnAlert.replace("_", " ")})</div>
                 <div>Business impact score: <b className="text-ink">{cur.businessImpact?.impactScore ?? "n/a"}/100</b> ({cur.businessImpact?.dependentCount ?? 0} transitive dependents)</div>
-                <div>ML calibration: <b className="text-ink">{cur.risk.probabilityCalibration?.modelVersion ?? "n/a"}</b> · Brier {cur.risk.probabilityCalibration?.brierScore ?? "n/a"} · ECE {cur.risk.probabilityCalibration?.ece ?? "n/a"}</div>
+                <div>ML calibration: <b className="text-ink">{cur.risk.probabilityCalibration?.modelVersion ?? "n/a"}</b> · Brier {cur.risk.probabilityCalibration?.brierScore ?? "n/a"} · ECE {cur.risk.probabilityCalibration?.ece ?? "n/a"}{cur.risk.probabilityCalibration && !cur.risk.probabilityCalibration.calibrated && cur.risk.probabilityCalibration.suppressionReason ? ` · suppressed (${cur.risk.probabilityCalibration.suppressionReason})` : ""}</div>
               </div>
             </Card>
           )}
@@ -90,7 +90,7 @@ export default function Predictive() {
       <Card title="Forecast methodology">
         <ul className="list-disc space-y-1 pl-5 text-[12px] text-mute">
           <li><b>Risk score</b> = Σ weight × factor (anomaly severity, deterioration trend, persistence, dependency impact, error/latency pressure, failure-signature similarity), normalised to 0–100. Weights are configurable illustrative starting values, not validated constants (Settings).</li>
-          <li><b>Forecast</b>: Theil-Sen robust slope over the last {a.run.inputSummary ? "N" : "N"} contiguous windows; ETA = (limit − current) / slope; the band uses first/third-quartile pairwise slopes. Estimates are suppressed if data is insufficient or the trend is not monotonic (consistency &lt; 70%).</li>
+          <li><b>Forecast</b>: Theil-Sen robust slope over the trailing contiguous windows; ETA = (limit − current) / slope; the band uses residual conformal uncertainty intervals around the median pairwise trend. Estimates are suppressed if data is insufficient or the trend is not monotonic (consistency &lt; 70%).</li>
           <li>Limits: memory/disk ≥ 93%, pool ≥ 95%, CPU ≥ 95%, queue ≥ 3500, latency ≥ 2× SLO, error rate ≥ 15% (service SLOs are configurable). Shared with anomaly severity levels.</li>
           <li><b>Calibrated failure probability</b>: trained via L2-regularized Logistic Regression + chronological Platt Scaling (distinct from the 0–100 heuristic risk score). Evaluates Brier score and ECE on held-out scenarios/splits.</li>
         </ul>

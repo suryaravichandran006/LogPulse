@@ -1,14 +1,18 @@
 /**
  * Evaluation module. Replays each scenario chronologically; at every step the analytics only see
  * data from windows completed at that time. Ground truth is used here ONLY for scoring.
- * Compares LogPulse hybrid detection with a naive static-threshold baseline. Results are computed,
- * never hardcoded - including cases where the simple baseline performs as well or better.
+ * Compares LogPulse hybrid detection with Isolation Forest and a naive static-threshold baseline.
  */
 import type { AnalysisConfig, GroundTruth } from "./types";
 import { coreAt, type PipelineContext } from "./orchestrator";
 import { windowValue } from "./features";
-import { buildSamplesFromStore, computeCalibrationMetrics, extractCausalPredictionFeatures, predictFailureProbability, trainCalibratedFailureModel, type LabeledWindowSample } from "./ml-predict";
+import { isFailureWithinHorizon } from "./ml-model-cache";
+import {
+  buildSamplesFromStore, computeCalibrationMetrics, extractCausalPredictionFeatures,
+  predictFailureProbability, trainCalibratedFailureModelSplit, type FeatureExtractCache, type LabeledWindowSample,
+} from "./ml-predict";
 import { evaluateLogHubDataset, LOGHUB_DATASETS, type LogHubDatasetEval } from "./loghub";
+import { buildAdjacency } from "./topology";
 import { median, round } from "./util";
 
 interface Confusion { tp: number; fp: number; fn: number; tn: number }
@@ -47,7 +51,7 @@ export interface ScenarioEval {
   rawAnomalies: number;
   incidents: number;
   maxRiskInBenign: number | null;
-  forecasts: { issued: number; crossed: number; hits: number; maeMin: number | null };
+  forecasts: { issued: number; crossed: number; hits: number; intervalCovered: number; maeMin: number | null };
   steps: number;
 }
 
@@ -67,13 +71,17 @@ export interface EvaluationResult {
     rootTop3: number | null;
     typeAccuracy: number | null;
     alertReduction: number | null;
-    forecast: { issued: number; crossed: number; hits: number; hitRate: number | null; maeMin: number | null };
+    forecast: { issued: number; crossed: number; hits: number; hitRate: number | null; intervalCoverage: number | null; maeMin: number | null };
     calibration: {
       brierScore: number | null;
       ece: number | null;
       logLoss: number | null;
       prAuc: number | null;
       evaluatedWindows: number;
+      preOnsetBrierScore: number | null;
+      preOnsetEce: number | null;
+      preOnsetPrAuc: number | null;
+      preOnsetWindows: number;
       protocol: string;
     };
   };
@@ -130,7 +138,7 @@ export function evaluateScenario(ctx: PipelineContext, truth: GroundTruth, name:
   let firstAnomaly: number | null = null;
   let top1W: boolean | null = null;
   let maxBenign = 0;
-  const fcAll: { issuedAt: number; from: number; thr: number; svc: string; metric: string }[] = [];
+  const fcAll: { issuedAt: number; from: number; to: number; thr: number; svc: string; metric: string }[] = [];
   let top1O: boolean | null = null;
   let top3O: boolean | null = null;
   let topSvc: string | null = null;
@@ -171,7 +179,9 @@ export function evaluateScenario(ctx: PipelineContext, truth: GroundTruth, name:
         if (p.status === "forecast" && p.withinHorizon && p.riskScore >= config.warningRiskThreshold && p.service === truth.rootCauseService && firstForecast == null) firstForecast = t;
       }
       for (const p of core.predictions) {
-        if (p.status === "forecast" && p.withinHorizon && p.etaWindow && p.threshold != null) fcAll.push({ issuedAt: t, from: p.etaWindow.fromMs, thr: p.threshold, svc: p.service, metric: p.metric });
+        if (p.status === "forecast" && p.withinHorizon && p.etaWindow && p.threshold != null) {
+          fcAll.push({ issuedAt: t, from: p.etaWindow.fromMs, to: p.etaWindow.toMs, thr: p.threshold, svc: p.service, metric: p.metric });
+        }
       }
       const inc = [...core.incidents].filter((i) => i.affectedServices.includes(truth.rootCauseService!)).sort((a, b) => b.businessPriority - a.businessPriority)[0];
       if (inc) {
@@ -198,11 +208,10 @@ export function evaluateScenario(ctx: PipelineContext, truth: GroundTruth, name:
   }
   const lead = (a: number | null) => (a != null && truth.onsetMs != null ? round((truth.onsetMs - a) / 60000, 1) : null);
 
-  // Forecast horizon performance: every forecast that claimed a threshold crossing within the horizon is
-  // checked against what actually happened afterwards (threshold crossed within horizon + one window?).
   let issued = 0;
   let crossed = 0;
   let hits = 0;
+  let intervalCovered = 0;
   const errs: number[] = [];
   const horizonMs = (config.forecastHorizonMinutes + config.windowMinutes) * 60000;
   for (const f of fcAll) {
@@ -221,6 +230,7 @@ export function evaluateScenario(ctx: PipelineContext, truth: GroundTruth, name:
       crossed++;
       errs.push(Math.abs(actual - f.from) / 60000);
       if (actual - f.issuedAt <= horizonMs) hits++;
+      if (actual >= f.from - store.windowMs / 2 && actual <= f.to + store.windowMs / 2) intervalCovered++;
     }
   }
 
@@ -234,7 +244,7 @@ export function evaluateScenario(ctx: PipelineContext, truth: GroundTruth, name:
     firstForecastMs: firstForecast, forecastLeadMin: lead(firstForecast), topService: topSvc, topType, rootTop1AtOnset: truth.hasIncident ? top1O : null, rootTop3AtOnset: truth.hasIncident ? top3O : null,
     rootTop1AtWarning: truth.hasIncident ? top1W ?? false : null, typeMatchesTruth: truth.hasIncident ? topType === truth.rootCauseType : null,
     rawAnomalies: finalCore.anomalies.filter((a) => a.severity !== "info").length, incidents: finalCore.incidents.length, maxRiskInBenign: truth.benign ? round(maxBenign, 1) : null,
-    forecasts: { issued, crossed, hits, maeMin: errs.length ? round(errs.reduce((a, b) => a + b, 0) / errs.length, 1) : null }, steps,
+    forecasts: { issued, crossed, hits, intervalCovered, maeMin: errs.length ? round(errs.reduce((a, b) => a + b, 0) / errs.length, 1) : null }, steps,
   };
 }
 
@@ -261,64 +271,79 @@ export function aggregateEvaluation(
   contexts?: { ctx: PipelineContext; truth: GroundTruth }[],
 ): EvaluationResult {
   const inc = list.filter((s) => s.hasIncident);
-  const f = list.reduce((a, s) => ({ issued: a.issued + s.forecasts.issued, crossed: a.crossed + s.forecasts.crossed, hits: a.hits + s.forecasts.hits }), { issued: 0, crossed: 0, hits: 0 });
+  const f = list.reduce(
+    (a, s) => ({
+      issued: a.issued + s.forecasts.issued,
+      crossed: a.crossed + s.forecasts.crossed,
+      hits: a.hits + s.forecasts.hits,
+      intervalCovered: a.intervalCovered + s.forecasts.intervalCovered,
+    }),
+    { issued: 0, crossed: 0, hits: 0, intervalCovered: 0 },
+  );
   const maes = list.map((s) => s.forecasts.maeMin).filter((x): x is number => x != null);
   const raw = inc.reduce((a, s) => a + s.rawAnomalies, 0);
   const incs = inc.reduce((a, s) => a + s.incidents, 0);
 
-  // Leave-One-Scenario-Out (LOSO) ML probability calibration across contexts (zero leakage)
+  // Leave-One-Scenario-Out (LOSO) ML probability calibration with disjoint train/val scenarios (zero leakage)
   const calPreds: { prob: number; label: 0 | 1 }[] = [];
-  if (contexts && contexts.length >= 2) {
-    const perScenarioSamples = contexts.map(({ ctx, truth }) => {
-      const endCore = coreAt(ctx, ctx.store.end);
-      return {
-        id: truth.scenarioId,
-        ctx,
-        truth,
-        samples: buildSamplesFromStore(
-          ctx.store,
-          ctx.det,
-          endCore.anomalies,
-          config,
-          config.forecastHorizonMinutes,
-          (svc, endMs) =>
-            truth.hasIncident &&
-            truth.warningStartMs != null &&
-            truth.recoveryEndMs != null &&
-            truth.affectedServices.includes(svc) &&
-            endMs > truth.warningStartMs &&
-            endMs <= truth.recoveryEndMs + config.forecastHorizonMinutes * 60000,
-          truth.scenarioId,
-        ),
-      };
-    });
+  const preOnsetPreds: { prob: number; label: 0 | 1 }[] = [];
+  const horizonMs = config.forecastHorizonMinutes * 60000;
+  const dependsOn = buildAdjacency(config.dependencies).dependsOn;
+
+  if (contexts && contexts.length >= 3) {
+    const perScenarioSamples = contexts.map(({ ctx, truth }) => ({
+      id: truth.scenarioId,
+      hasIncident: truth.hasIncident,
+      ctx,
+      truth,
+      samples: buildSamplesFromStore(
+        ctx.store,
+        ctx.det,
+        config,
+        config.forecastHorizonMinutes,
+        (svc, endMs) => isFailureWithinHorizon(truth, svc, endMs, horizonMs),
+        truth.scenarioId,
+        { anomaliesAt: (_w, endMs) => coreAt(ctx, endMs).anomalies },
+      ),
+    }));
+
     for (let i = 0; i < perScenarioSamples.length; i++) {
+      const others = perScenarioSamples.filter((_, j) => j !== i);
+      const incOthers = others.filter((o) => o.hasIncident);
+      const valIds = new Set(incOthers.slice(-2).map((o) => o.id));
       const trainSamples: LabeledWindowSample[] = [];
-      for (let j = 0; j < perScenarioSamples.length; j++) {
-        if (i !== j) trainSamples.push(...perScenarioSamples[j].samples);
+      const valSamples: LabeledWindowSample[] = [];
+      for (const o of others) {
+        if (valIds.has(o.id)) valSamples.push(...o.samples);
+        else trainSamples.push(...o.samples);
       }
-      const model = trainCalibratedFailureModel(trainSamples, `LOSO excluding ${perScenarioSamples[i].id}`);
+
+      const model = trainCalibratedFailureModelSplit(trainSamples, valSamples, `LOSO excluding ${perScenarioSamples[i].id}`);
+      if (!model.calibrated) continue;
+
       const target = perScenarioSamples[i];
       const baseW = Math.floor((target.ctx.store.baselineEndMs - target.ctx.store.start) / target.ctx.store.windowMs);
+      const featCache: FeatureExtractCache = { dependsOn, defsByService: new Map(), slopeByKey: new Map() };
+
       for (let w = baseW; w < target.ctx.store.nWindows; w++) {
         const t = target.ctx.store.start + (w + 1) * target.ctx.store.windowMs;
         const c = coreAt(target.ctx, t);
         for (const svc of target.ctx.store.services) {
-          const feat = extractCausalPredictionFeatures(target.ctx.store, target.ctx.det, c.anomalies, config, svc, w, config.forecastHorizonMinutes);
+          const feat = extractCausalPredictionFeatures(target.ctx.store, target.ctx.det, c.anomalies, config, svc, w, config.forecastHorizonMinutes, featCache);
           if (!feat) continue;
-          const pos =
-            target.truth.hasIncident &&
-            target.truth.warningStartMs != null &&
-            target.truth.recoveryEndMs != null &&
-            target.truth.affectedServices.includes(svc) &&
-            t > target.truth.warningStartMs &&
-            t <= target.truth.recoveryEndMs + config.forecastHorizonMinutes * 60000;
-          calPreds.push({ prob: predictFailureProbability(model, feat.features), label: pos ? 1 : 0 });
+          const p = predictFailureProbability(model, feat.features);
+          if (p == null) continue;
+          const pos = isFailureWithinHorizon(target.truth, svc, t, horizonMs);
+          calPreds.push({ prob: p, label: pos ? 1 : 0 });
+          if (!target.truth.hasIncident || (target.truth.onsetMs != null && t < target.truth.onsetMs)) {
+            preOnsetPreds.push({ prob: p, label: pos ? 1 : 0 });
+          }
         }
       }
     }
   }
   const calMetrics = computeCalibrationMetrics(calPreds);
+  const preMetrics = computeCalibrationMetrics(preOnsetPreds);
   const loghub = LOGHUB_DATASETS.map((d) => evaluateLogHubDataset(d.id, config));
 
   return {
@@ -330,21 +355,31 @@ export function aggregateEvaluation(
       staticBaseline: aggregateOf(list, (s) => s.staticBaseline),
       rootTop1: inc.length ? inc.filter((s) => s.rootTop1AtOnset).length / inc.length : null, rootTop3: inc.length ? inc.filter((s) => s.rootTop3AtOnset).length / inc.length : null,
       typeAccuracy: inc.length ? inc.filter((s) => s.typeMatchesTruth).length / inc.length : null, alertReduction: raw ? 1 - incs / raw : null,
-      forecast: { ...f, hitRate: f.issued ? f.hits / f.issued : null, maeMin: maes.length ? round(maes.reduce((a, b) => a + b, 0) / maes.length, 1) : null },
+      forecast: {
+        issued: f.issued,
+        crossed: f.crossed,
+        hits: f.hits,
+        hitRate: f.issued ? f.hits / f.issued : null,
+        intervalCoverage: f.crossed ? round(f.intervalCovered / f.crossed, 4) : null,
+        maeMin: maes.length ? round(maes.reduce((a, b) => a + b, 0) / maes.length, 1) : null,
+      },
       calibration: {
         ...calMetrics,
         evaluatedWindows: calPreds.length,
-        protocol: "Leave-One-Scenario-Out (LOSO) Logistic Regression + Platt Scaling",
+        preOnsetBrierScore: preMetrics.brierScore,
+        preOnsetEce: preMetrics.ece,
+        preOnsetPrAuc: preMetrics.prAuc,
+        preOnsetWindows: preOnsetPreds.length,
+        protocol: "Leave-One-Scenario-Out (LOSO) Logistic Regression + Disjoint Validation Platt Scaling",
       },
     },
     loghub,
     notes: [
-      `Chronological protocol: the first ${config.baselineMinutes} minutes of each scenario fit statistical baselines and Isolation Forest trees (training); every later ${config.windowMinutes}-minute step is evaluated using only data completed at that time (test).`,
-      `Step labels: a step is positive if its window overlaps [warning start, recovery end] of the labelled incident; benign scenarios have no positive steps. An alert is any incident candidate with risk ≥ ${config.warningRiskThreshold}.`,
-      "Sub-threshold early deviations cannot be detected by any method, so step-level recall is expected to be below 100%.",
+      `Chronological protocol: the leading baseline period fits statistical baselines and Isolation Forest trees; every subsequent step is evaluated causally using only windows completed at or before that timestamp.`,
+      `Future-horizon probability label: positive iff failure onset occurs within (t, t + ${config.forecastHorizonMinutes} min] or is active before recoveryEndMs (never positive after recovery). Pre-onset calibration is also reported separately on t < onsetMs.`,
+      "Calibrated probabilities are strictly suppressed (null) whenever training or independent validation partitions lack sufficient positive/negative samples.",
       `Static baseline: alert when any service breaches fixed limits (error rate ≥5%, CPU/memory/disk ≥90%, pool ≥95%, queue ≥3000, latency ≥1000 ms).`,
-      "Calibrated failure probabilities (0–100%) are evaluated via Leave-One-Scenario-Out cross-validation (synthetic) and strict chronological 50%/20%/30% train/val/test splits (LogHub HDFS, BGL, OpenStack), and are kept separate from heuristic 0–100 risk scores.",
-      "Sample size for synthetic scenarios is 8 seeded scenarios; LogHub evaluations use reproducible schema-matched traces unless full external LogHub files are uploaded. Results demonstrate mechanics and comparative behavior, not guaranteed production accuracy.",
+      "Real-world LogHub evaluation uses authentic bundled datasets in data/loghub/ (HDFS_2k + anomaly_label.csv, BGL 2005-06-08 contiguous day, OpenStack_abnormal + anomaly_labels.txt) with strict chronological 50%/20%/30% train/val/test partitions.",
     ],
   };
 }

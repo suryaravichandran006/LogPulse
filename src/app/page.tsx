@@ -12,7 +12,7 @@ export default function Overview() {
   const { analysis: a, datasetId } = useApp();
   const router = useRouter();
   if (!a) return <Empty title="No analysis available" hint="Pick a dataset in the header." />;
-  const cfg = { high: 50, critical: 75 };
+  const cfg = { high: a.system.thresholds?.high ?? 50, critical: a.system.thresholds?.critical ?? 75 };
   const top = a.incidents[0];
   const hiSvc = [...a.services].sort((x, y) => y.risk.score - x.risk.score)[0];
   const next = a.incidents.filter((i) => i.riskScore >= 25).slice(0, 5);

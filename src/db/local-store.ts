@@ -46,6 +46,7 @@ export class LocalJsonStore implements PersistenceStore {
   private stateFile: string;
   private chunksDir: string;
   private state: LocalState;
+  private rateBuckets = new Map<string, { count: number; resetAt: number }>();
 
   constructor(dir?: string) {
     this.dir = path.resolve(dir ?? process.env.LOGPULSE_LOCAL_DATA_DIR ?? ".logpulse-data");
@@ -364,5 +365,27 @@ export class LocalJsonStore implements PersistenceStore {
 
   async listJobs(orgId: string, limit = 30) {
     return this.state.jobs.filter((x) => x.orgId === orgId).slice(0, limit);
+  }
+
+  async consumeRateLimit(key: string, limit: number, windowMs: number) {
+    const now = Date.now();
+    let b = this.rateBuckets.get(key);
+    if (!b || now >= b.resetAt) {
+      b = { count: 0, resetAt: now + windowMs };
+      this.rateBuckets.set(key, b);
+      if (this.rateBuckets.size > 10_000) {
+        for (const [k, v] of this.rateBuckets) {
+          if (now >= v.resetAt) this.rateBuckets.delete(k);
+          if (this.rateBuckets.size <= 5_000) break;
+        }
+      }
+    }
+    b.count++;
+    return {
+      allowed: b.count <= limit,
+      limit,
+      remaining: Math.max(0, limit - b.count),
+      retryAfterSec: Math.max(1, Math.ceil((b.resetAt - now) / 1000)),
+    };
   }
 }

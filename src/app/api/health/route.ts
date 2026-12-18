@@ -1,4 +1,5 @@
 import { getStore } from "@/db/provider";
+import { logger } from "@/lib/server/logger";
 
 export const dynamic = "force-dynamic";
 
@@ -11,12 +12,19 @@ export async function GET() {
         ok: health.ok,
         service: "logpulse-ai",
         storageMode: health.mode,
-        detail: health.detail,
+        detail: process.env.NODE_ENV === "production" ? (health.ok ? "ready" : "unavailable") : health.detail,
         timestamp: new Date().toISOString(),
       },
-      { status: health.ok ? 200 : 503 },
+      {
+        status: health.ok ? 200 : 503,
+        headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" },
+      },
     );
   } catch (e) {
-    return Response.json({ ok: false, error: (e as Error).message }, { status: 500 });
+    logger.error("Health check failed", { err: e });
+    return Response.json(
+      { ok: false, error: "Service unavailable" },
+      { status: 503, headers: { "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff" } },
+    );
   }
 }

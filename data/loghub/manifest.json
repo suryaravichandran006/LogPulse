@@ -1,0 +1,76 @@
+{
+  "generatedAt": "2026-12-18T05:14:31.624Z",
+  "files": {
+    "HDFS_2k.log": {
+      "sha256": "7c967000980c086ed55fa6544ba4f05fe66d44622795e890c68caf8bbb635035",
+      "bytes": 287848,
+      "lines": 2000,
+      "url": "https://api.github.com/repos/logpai/loghub/contents/HDFS/HDFS_2k.log",
+      "headers": {
+        "Accept": "application/vnd.github.raw"
+      },
+      "source": "logpai/loghub (HDFS/HDFS_2k.log)",
+      "license": "MIT"
+    },
+    "HDFS_2k_anomaly_label.csv": {
+      "sha256": "90e9c30194626e173add29cb7ebe9ddf57e3cb80b4fc3abe05e31ad68132b048",
+      "bytes": 69106,
+      "lines": 2201,
+      "url": "https://api.github.com/repos/logpai/loglizer/git/blobs/9a2f9e8241854967659381b3d78545b6aaab4fd4",
+      "headers": {
+        "Accept": "application/vnd.github.raw"
+      },
+      "source": "logpai/loglizer (data/HDFS/anomaly_label.csv filtered to HDFS_2k blocks)",
+      "license": "MIT"
+    },
+    "BGL_2k.log": {
+      "sha256": "2a819ea540909db682005c9cf948387a40729b5c2e9f19d430e29ce704825496",
+      "bytes": 317150,
+      "lines": 2000,
+      "url": "https://api.github.com/repos/logpai/loghub/contents/BGL/BGL_2k.log",
+      "headers": {
+        "Accept": "application/vnd.github.raw"
+      },
+      "source": "logpai/loghub (BGL/BGL_2k.log)",
+      "license": "MIT"
+    },
+    "BGL_2005-06-08.log": {
+      "sha256": "d2f636b1d0951f3f5ce95d1e0c31c90af17376b5cd8cb9cbb75e92022b733fd4",
+      "bytes": 1429009,
+      "lines": 10676,
+      "url": "https://zenodo.org/records/8196385/files/BGL.zip?download=1",
+      "headers": {},
+      "source": "Zenodo 8196385 BGL.zip (contiguous UTC day 2005.06.08 extracted from BGL.log)",
+      "license": "Public Research Dataset (Oliner & Stearley 2007)"
+    },
+    "OpenStack_2k.log": {
+      "sha256": "025a1bc64ff5b2ef4a4bda6c4ad5c5c5f18478b71cd1ad2b0676e01625629f2f",
+      "bytes": 595119,
+      "lines": 2000,
+      "url": "https://api.github.com/repos/logpai/loghub/contents/OpenStack/OpenStack_2k.log",
+      "headers": {
+        "Accept": "application/vnd.github.raw"
+      },
+      "source": "logpai/loghub (OpenStack/OpenStack_2k.log)",
+      "license": "MIT"
+    },
+    "OpenStack_abnormal.log": {
+      "sha256": "7ab718fbb2f2b804893955cecf37ad9533cfa0efaf5b03009474d5bb019b6af4",
+      "bytes": 5436122,
+      "lines": 18434,
+      "url": "https://zenodo.org/records/8196385/files/OpenStack.tar.gz?download=1",
+      "headers": {},
+      "source": "Zenodo 8196385 OpenStack.tar.gz (openstack_abnormal.log)",
+      "license": "Public Research Dataset (Du et al. 2017)"
+    },
+    "OpenStack_anomaly_labels.txt": {
+      "sha256": "0882aa484f285e3dda476ff39ed739603c446f27b76bb113e284cda6ebb09d0b",
+      "bytes": 243,
+      "lines": 5,
+      "url": "https://zenodo.org/records/8196385/files/OpenStack.tar.gz?download=1",
+      "headers": {},
+      "source": "Zenodo 8196385 OpenStack.tar.gz (anomaly_labels.txt)",
+      "license": "Public Research Dataset (Du et al. 2017)"
+    }
+  }
+}

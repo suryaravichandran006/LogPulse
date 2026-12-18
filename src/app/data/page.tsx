@@ -106,7 +106,7 @@ export default function DataSources() {
               <div>
                 <div className="mb-1 text-[11px] uppercase tracking-wide text-mute">Field mapping (auto-detected; adjust if needed)</div>
                 <div className="grid grid-cols-2 gap-1.5">
-                  {CANONICAL_FIELDS.slice(0, 8).map((cf) => (
+                  {CANONICAL_FIELDS.map((cf) => (
                     <label key={cf} className="flex items-center justify-between gap-2 text-[11px]">{cf}<select className={inputCls} value={mapping[cf] ?? ""} onChange={(e) => setMapping((m) => ({ ...m, [cf]: e.target.value }))}><option value="">— none —</option>{preview.fields.map((f) => <option key={f}>{f}</option>)}</select></label>
                   ))}
                 </div>

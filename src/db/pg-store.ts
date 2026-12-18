@@ -5,7 +5,7 @@ import type { AnalysisConfig, DatasetSummary, IngestionReport, LogEvent } from "
 import * as schema from "./schema";
 import {
   analysisRuns, appSettings, auditLog, backgroundJobs, configAudit, datasetChunks,
-  datasets, evaluationResults, feedback, incidentWorkflow, organizations, sessions, users,
+  datasets, evaluationResults, feedback, incidentWorkflow, organizations, rateLimits, sessions, users,
 } from "./schema";
 import type {
   AuditLogRow, ConfigAuditRow, FeedbackRow, JobRecord, OrganizationRecord, PersistenceStore,
@@ -350,5 +350,30 @@ export class PostgresStore implements PersistenceStore {
   async listJobs(orgId: string, limit = 30): Promise<JobRecord[]> {
     const rows = await this.db.select().from(backgroundJobs).where(eq(backgroundJobs.orgId, orgId)).orderBy(desc(backgroundJobs.createdAt)).limit(limit);
     return rows.map((r) => ({ ...r, status: r.status as JobRecord["status"], createdAt: r.createdAt.toISOString(), updatedAt: r.updatedAt.toISOString() }));
+  }
+
+  async consumeRateLimit(key: string, limit: number, windowMs: number) {
+    const nextReset = new Date(Date.now() + windowMs);
+    const res = await this.pool.query<{ count: number; reset_at: Date }>(
+      `INSERT INTO rate_limits (key, count, reset_at)
+       VALUES ($1, 1, $2)
+       ON CONFLICT (key) DO UPDATE SET
+         count = CASE WHEN rate_limits.reset_at <= now() THEN 1 ELSE rate_limits.count + 1 END,
+         reset_at = CASE WHEN rate_limits.reset_at <= now() THEN $2 ELSE rate_limits.reset_at END
+       RETURNING count, reset_at`,
+      [key, nextReset],
+    );
+    const row = res.rows[0];
+    const count = Number(row?.count ?? 1);
+    const resetMs = row?.reset_at ? new Date(row.reset_at).getTime() : nextReset.getTime();
+    if (Math.random() < 0.01) {
+      this.db.delete(rateLimits).where(lte(rateLimits.resetAt, new Date())).catch(() => {});
+    }
+    return {
+      allowed: count <= limit,
+      limit,
+      remaining: Math.max(0, limit - count),
+      retryAfterSec: Math.max(1, Math.ceil((resetMs - Date.now()) / 1000)),
+    };
   }
 }

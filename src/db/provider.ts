@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { getDb, getPool } from "./index";
+import { closeDbPool, getDb, getPool } from "./index";
 import { LocalJsonStore } from "./local-store";
 import { ensurePostgresSchema } from "./migrate";
 import { PostgresStore } from "./pg-store";
@@ -35,36 +35,69 @@ export const DEMO_USERS: { id: string; orgId: string; email: string; name: strin
   { id: "usr-sandbox-admin", orgId: "org-sandbox", email: "sandbox@logpulse.local", name: "Sandbox Org Admin", role: "admin", password: "LogPulse!Sandbox2026" },
 ];
 
+export function isDemoSeedingAllowed(): boolean {
+  if (process.env.NODE_ENV === "production") return false;
+  return (process.env.LOGPULSE_AUTH_MODE ?? "demo").toLowerCase() === "demo";
+}
+
 async function seedIfEmpty(store: PersistenceStore) {
   if (g.__lpSeeded) return;
   const orgs = await store.listOrganizations();
   if (!orgs.some((o) => o.id === "org-default")) {
     await store.upsertOrganization({ id: "org-default", name: "Default Enterprise Org", slug: "default", retentionDays: 30 });
   }
-  if (!orgs.some((o) => o.id === "org-sandbox")) {
+
+  const allowDemoSeed = isDemoSeedingAllowed();
+  if (allowDemoSeed && !orgs.some((o) => o.id === "org-sandbox")) {
     await store.upsertOrganization({ id: "org-sandbox", name: "Isolated Sandbox Org", slug: "sandbox", retentionDays: 14 });
   }
+
   const existingUsers = await store.listUsers();
   if (existingUsers.length === 0) {
-    for (const u of DEMO_USERS) {
-      await store.upsertUser({
-        id: u.id,
-        orgId: u.orgId,
-        email: u.email,
-        name: u.name,
-        role: u.role,
-        passwordHash: hashPassword(u.password),
-        oidcSub: null,
-        active: true,
-      });
+    if (allowDemoSeed) {
+      for (const u of DEMO_USERS) {
+        await store.upsertUser({
+          id: u.id,
+          orgId: u.orgId,
+          email: u.email,
+          name: u.name,
+          role: u.role,
+          passwordHash: hashPassword(u.password),
+          oidcSub: null,
+          active: true,
+        });
+      }
+    } else {
+      const bootEmail = process.env.LOGPULSE_BOOTSTRAP_ADMIN_EMAIL?.trim().toLowerCase();
+      const bootPass = process.env.LOGPULSE_BOOTSTRAP_ADMIN_PASSWORD ?? "";
+      if (bootEmail && bootPass.length >= 12) {
+        await store.upsertUser({
+          id: `usr-${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
+          orgId: "org-default",
+          email: bootEmail,
+          name: "Organization Admin",
+          role: "admin",
+          passwordHash: hashPassword(bootPass),
+          oidcSub: null,
+          active: true,
+        });
+      }
     }
   }
   g.__lpSeeded = true;
 }
 
 async function initStore(): Promise<PersistenceStore> {
-  const mode = (process.env.LOGPULSE_STORAGE_MODE ?? "auto").toLowerCase();
+  const isProd = process.env.NODE_ENV === "production";
+  const defaultMode = isProd ? "postgres" : "auto";
+  const mode = (process.env.LOGPULSE_STORAGE_MODE ?? defaultMode).toLowerCase();
   const autoInit = process.env.LOGPULSE_AUTO_INIT_DB !== "false";
+
+  if (isProd && mode === "auto") {
+    throw new Error(
+      "LOGPULSE_STORAGE_MODE=auto is disallowed in production to prevent silent local storage fallback. Set LOGPULSE_STORAGE_MODE=postgres (recommended) or explicitly LOGPULSE_STORAGE_MODE=local.",
+    );
+  }
 
   if (mode !== "local") {
     const pool = getPool();
@@ -77,16 +110,19 @@ async function initStore(): Promise<PersistenceStore> {
         await seedIfEmpty(pg);
         return pg;
       } catch (e) {
-        if (mode === "postgres") {
-          throw new Error(`PostgreSQL connection failed with LOGPULSE_STORAGE_MODE=postgres: ${(e as Error).message}`);
+        if (mode === "postgres" || isProd) {
+          throw new Error(`PostgreSQL connection failed with LOGPULSE_STORAGE_MODE=${mode}: ${(e as Error).message}`);
         }
-        console.warn("[db] PostgreSQL unreachable in auto mode; falling back to standalone local store:", (e as Error).message);
+        console.warn("[db] PostgreSQL unreachable in dev auto mode; falling back to standalone local store:", (e as Error).message);
       }
-    } else if (mode === "postgres") {
-      throw new Error("DATABASE_URL is required when LOGPULSE_STORAGE_MODE=postgres");
+    } else if (mode === "postgres" || isProd) {
+      throw new Error(`DATABASE_URL is required when LOGPULSE_STORAGE_MODE=${mode}`);
     }
   }
 
+  if (isProd) {
+    console.warn("[db] Running in production with explicit LOGPULSE_STORAGE_MODE=local (single-node local JSON persistence).");
+  }
   const local = new LocalJsonStore();
   await seedIfEmpty(local);
   return local;
@@ -100,6 +136,12 @@ export async function getStore(): Promise<PersistenceStore> {
     });
   }
   return g.__lpStorePromise;
+}
+
+export async function shutdownStore(): Promise<void> {
+  g.__lpStorePromise = undefined;
+  g.__lpSeeded = false;
+  await closeDbPool();
 }
 
 export function resetStoreForTests(customStore?: PersistenceStore) {

@@ -1,22 +1,56 @@
-name: LogPulse AI CI
+name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [main]
   pull_request:
-    branches: [main, master]
 
 jobs:
   verify:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: logpulse
+          POSTGRES_PASSWORD: ci-postgres-password
+          POSTGRES_DB: logpulse
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U logpulse -d logpulse"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: "22"
           cache: npm
+
       - run: npm ci
-      - run: npm run lint
-      - run: npm run typecheck
-      - run: npx vitest run
-      - run: LOGPULSE_STORAGE_MODE=local npm run build -- --webpack
+      - name: Verify LogHub dataset checksums
+        run: node scripts/fetch-loghub.mjs --verify
+      - name: Lint
+        run: npm run lint
+      - name: Typecheck
+        run: npm run typecheck
+      - name: Dependency vulnerability scan (production)
+        run: npm audit --omit=dev --audit-level=high
+      - name: Run unit, ML, leakage, and API security tests
+        run: npm test
+      - name: Verify SQL schema migrations against PostgreSQL
+        run: |
+          PGPASSWORD=ci-postgres-password psql -h localhost -U logpulse -d logpulse -f drizzle/0000_init.sql
+      - name: Production build
+        env:
+          LOGPULSE_STORAGE_MODE: local
+        run: npm run build
+      - name: Install Playwright Chromium
+        run: npx playwright install --with-deps chromium
+      - name: Run Playwright E2E suite
+        run: npm run test:e2e
+      - name: Build Docker image
+        run: docker build -t logpulse:ci .

@@ -11,7 +11,7 @@ import type {
 import type { FeatureStore } from "./features";
 import { availableWindows } from "./features";
 import { SEV_RANK } from "./detect";
-import { buildAdjacency, hopDistance, serviceConfig, serviceLabel, TIER_WEIGHT, transitive, WORKFLOWS } from "./topology";
+import { buildAdjacency, serviceConfig, serviceLabel, TIER_WEIGHT, transitive, WORKFLOWS } from "./topology";
 import { clamp, round, shortHash } from "./util";
 
 export function mergeTopology(config: AnalysisConfig, store: FeatureStore): TopologyEdge[] {
@@ -79,20 +79,50 @@ export interface CorrelationOutput {
   edges: TopologyEdge[];
 }
 
+function twoHopReachable(edges: { from: string; to: string }[]): Map<string, Set<string>> {
+  const nb = new Map<string, Set<string>>();
+  for (const e of edges) {
+    if (!nb.has(e.from)) nb.set(e.from, new Set());
+    if (!nb.has(e.to)) nb.set(e.to, new Set());
+    nb.get(e.from)!.add(e.to);
+    nb.get(e.to)!.add(e.from);
+  }
+  const reach = new Map<string, Set<string>>();
+  for (const [node, direct] of nb) {
+    const s = new Set<string>([node, ...direct]);
+    for (const d of direct) {
+      for (const d2 of nb.get(d) ?? []) s.add(d2);
+    }
+    reach.set(node, s);
+  }
+  return reach;
+}
+
 export function correlate(store: FeatureStore, anomalies: Anomaly[], config: AnalysisConfig, asOf: number): CorrelationOutput {
   const edges = mergeTopology(config, store);
   const pairs = edges.map((e) => ({ from: e.from, to: e.to }));
   const { dependsOn, dependents } = buildAdjacency(pairs);
+  const transDeps = new Map<string, Set<string>>();
+  const getTrans = (svc: string) => {
+    let s = transDeps.get(svc);
+    if (!s) {
+      s = transitive(svc, dependents);
+      transDeps.set(svc, s);
+    }
+    return s;
+  };
+  const twoHop = twoHopReachable(pairs);
   const evidence: Record<string, Evidence> = {};
   const cand = anomalies.filter((a) => a.severity !== "info");
   const gap = config.correlationGapMinutes * 60000;
   const uf = new UF(cand.length);
   for (let i = 0; i < cand.length; i++) {
+    const a = cand[i];
+    const rSet = twoHop.get(a.service);
     for (let j = i + 1; j < cand.length; j++) {
-      const a = cand[i];
       const b = cand[j];
       const timeGap = Math.max(0, Math.max(a.startMs, b.startMs) - Math.min(a.endMs, b.endMs));
-      if (a.service === b.service ? timeGap <= gap * 2 : timeGap <= gap && hopDistance(a.service, b.service, pairs) <= 2) uf.union(i, j);
+      if (a.service === b.service ? timeGap <= gap * 2 : timeGap <= gap && rSet?.has(b.service)) uf.union(i, j);
     }
   }
   const clusters = new Map<number, Anomaly[]>();
@@ -126,7 +156,7 @@ export function correlate(store: FeatureStore, anomalies: Anomaly[], config: Ana
       const mine = group.filter((a) => a.service === svc);
       const factors: HypothesisFactor[] = [];
       const temporal = spanMs === 0 ? 0.5 : 1 - (onset.get(svc)! - Math.min(...onsets)) / spanMs;
-      const downstream = [...transitive(svc, dependents)].filter((d) => affected.includes(d));
+      const downstream = [...getTrans(svc)].filter((d) => affected.includes(d));
       const depPos = affected.length > 1 ? downstream.length / (affected.length - 1) : 0.5;
       const strength = Math.max(...mine.map((a) => SEV_RANK[a.severity])) / 4;
       const resource = mine.some((a) => OWN_CAUSE_CATS.has(a.category));
@@ -138,7 +168,7 @@ export function correlate(store: FeatureStore, anomalies: Anomaly[], config: Ana
       const ownCause = Math.max(resource ? 1 : 0, ownShare, 0.1);
       const traceShare = tf.length ? (votes.get(svc) ?? 0) / tf.length : 0;
       const firstOnset = onset.get(svc)!;
-      const dep = store.deployments.find((d) => d.service_name === svc && d.timestamp <= firstOnset + store.windowMs && firstOnset - d.timestamp <= 60 * 60000);
+      const dep = store.deployments.find((d) => d.service_name === svc && d.timestamp <= Math.min(asOf, firstOnset + store.windowMs) && firstOnset - d.timestamp <= 60 * 60000);
       const depScore = dep ? (firstOnset - dep.timestamp <= 45 * 60000 ? 1 : 0.5) : 0;
       factors.push({ name: "Temporal precedence", weight: 20, value: temporal, note: `${svc} first deviated ${spanMs === 0 ? "at the same time as the other services" : temporal > 0.7 ? "earliest among affected services" : temporal > 0.3 ? "mid-sequence" : "after other services"}.` });
       factors.push({ name: "Dependency position", weight: 20, value: depPos, note: `${downstream.length} of ${Math.max(0, affected.length - 1)} other affected services depend on it (transitively).` });
@@ -161,9 +191,10 @@ export function correlate(store: FeatureStore, anomalies: Anomaly[], config: Ana
     }
 
     const top = candidates[0];
+    const topTrans = getTrans(top.svc);
     const hypotheses: RootCauseHypothesis[] = candidates.map((c, i) => {
-      const type = classifyType(c.svc, c.mine, group, c.downstream.length, !!c.dep, transitive(c.svc, dependents).size);
-      const role: RootCauseHypothesis["role"] = i === 0 ? "root_cause_candidate" : transitive(top.svc, dependents).has(c.svc) && c.score < top.score * 0.85 ? "downstream_symptom" : c.score >= top.score * 0.75 && c.resource ? "contributing_factor" : "downstream_symptom";
+      const type = classifyType(c.svc, c.mine, group, c.downstream.length, !!c.dep, getTrans(c.svc).size);
+      const role: RootCauseHypothesis["role"] = i === 0 ? "root_cause_candidate" : topTrans.has(c.svc) && c.score < top.score * 0.85 ? "downstream_symptom" : c.score >= top.score * 0.75 && c.resource ? "contributing_factor" : "downstream_symptom";
       const supporting = c.mine.flatMap((a) => a.evidenceIds);
       const traceVotes = votes.get(c.svc) ?? 0;
       if (traceVotes > 0) {
@@ -294,7 +325,7 @@ function propagationPath(root: string, affected: string[], dependents: Map<strin
   return best;
 }
 
-export function buildEvidenceGraph(inc: Incident, anomalies: Anomaly[], recs: Recommendation[], edges: TopologyEdge[], config: AnalysisConfig, store: FeatureStore): EvidenceGraph {
+export function buildEvidenceGraph(inc: Incident, anomalies: Anomaly[], recs: Recommendation[], edges: TopologyEdge[], config: AnalysisConfig, store: FeatureStore, asOf = store.end): EvidenceGraph {
   const nodes = new Map<string, GraphNode>();
   const out: GraphEdge[] = [];
   const add = (n: GraphNode) => nodes.set(n.id, n);
@@ -331,7 +362,7 @@ export function buildEvidenceGraph(inc: Incident, anomalies: Anomaly[], recs: Re
   if (rootFirst) for (const [s, a] of firstBySvc) if (s !== rootSvc && a.startMs >= rootFirst.startMs) link(`an:${rootFirst.id}`, `an:${a.id}`, "temporally_precedes", `+${Math.round((a.startMs - rootFirst.startMs) / 60000)} min`);
   // shared traces
   const tracePairs = new Map<string, number>();
-  for (const t of store.traceFailures) if (t.ts >= inc.firstObservedMs && t.ts <= inc.lastObservedMs + 600000) for (const s of t.services) if (s !== t.origin && svcSet.has(s) && svcSet.has(t.origin)) tracePairs.set(`${t.origin}>${s}`, (tracePairs.get(`${t.origin}>${s}`) ?? 0) + 1);
+  for (const t of store.traceFailures) if (t.ts >= inc.firstObservedMs && t.ts <= Math.min(asOf, inc.lastObservedMs + 600000)) for (const s of t.services) if (s !== t.origin && svcSet.has(s) && svcSet.has(t.origin)) tracePairs.set(`${t.origin}>${s}`, (tracePairs.get(`${t.origin}>${s}`) ?? 0) + 1);
   for (const [k, n] of tracePairs) {
     const [a, b] = k.split(">");
     link(`svc:${a}`, `svc:${b}`, "shares_trace", `${n} failing traces`);
@@ -352,7 +383,7 @@ export function buildEvidenceGraph(inc: Incident, anomalies: Anomaly[], recs: Re
       for (const p of potentials) link(`svc:${h.service}`, `svc:${p}`, "potentially_affects", "not yet observed");
     }
   });
-  for (const [, d] of [...store.deployments.entries()].filter(([, d]) => inc.affectedServices.includes(d.service_name) && d.timestamp >= inc.firstObservedMs - 3600000 && d.timestamp <= inc.lastObservedMs)) {
+  for (const [, d] of [...store.deployments.entries()].filter(([, d]) => inc.affectedServices.includes(d.service_name) && d.timestamp >= inc.firstObservedMs - 3600000 && d.timestamp <= Math.min(asOf, inc.lastObservedMs))) {
     add({ id: `dep:${d.event_id}`, type: "deployment", label: `Deploy ${d.deployment_version ?? ""}`.trim(), service: d.service_name, ts: d.timestamp, refId: d.event_id, detail: d.message });
     link(`dep:${d.event_id}`, `svc:${d.service_name}`, "correlates_with", "deployed to");
     const fa = firstBySvc.get(d.service_name);

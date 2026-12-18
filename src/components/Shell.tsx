@@ -79,9 +79,7 @@ function LoginScreen() {
             <div className="flex flex-wrap items-center gap-2">
               <Btn type="submit" variant="primary" disabled={busy}><KeyRound className="h-3.5 w-3.5" /> Sign in</Btn>
               {oidcEnabled && (
-                <form action="/api/v1/auth/oidc/start" method="GET">
-                  <Btn type="submit"><ShieldCheck className="h-3.5 w-3.5" /> Sign in with SSO (OIDC)</Btn>
-                </form>
+                <Btn type="button" onClick={() => { window.location.assign(`${window.location.origin}/api/v1/auth/oidc/start`); }}><ShieldCheck className="h-3.5 w-3.5" /> Sign in with SSO (OIDC)</Btn>
               )}
             </div>
           </form>

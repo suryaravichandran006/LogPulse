@@ -62,7 +62,7 @@ export default function Replay() {
       </Card>
       <div className="grid gap-4 xl:grid-cols-3">
         <Card title="Emerging risk" subtitle="System risk using only data available at each step" className="xl:col-span-2">
-          <RiskTimelineChart data={a.riskTimeline.map((r) => ({ ts: r.ts, system: r.system }))} asOf={a.asOfMs} high={50} critical={75} forecast={top?.predictedWindow ? { from: top.predictedWindow.fromMs, to: top.predictedWindow.toMs, label: "forecast window" } : null} />
+          <RiskTimelineChart data={a.riskTimeline.map((r) => ({ ts: r.ts, system: r.system }))} asOf={a.asOfMs} high={a.system.thresholds?.high ?? 50} critical={a.system.thresholds?.critical ?? 75} forecast={top?.predictedWindow ? { from: top.predictedWindow.fromMs, to: top.predictedWindow.toMs, label: "forecast window" } : null} />
           <div className="mt-2 grid gap-2 text-[12px] sm:grid-cols-3">
             <div className="rounded border border-line p-2"><div className="text-mute">Anomalies detected so far</div><b className="tabnum text-base">{a.anomalies.filter((x) => x.severity !== "info").length}</b></div>
             <div className="rounded border border-line p-2"><div className="text-mute">Correlated incidents</div><b className="tabnum text-base">{a.incidents.length}</b></div>

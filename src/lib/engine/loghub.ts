@@ -1,17 +1,27 @@
 /**
- * Real-world public LogHub dataset support: HDFS, BGL, OpenStack.
+ * Real-world public LogHub dataset integration: HDFS, BGL, OpenStack.
  *
  * Supports:
- * 1. Parsing and ground-truth extraction for raw LogHub logs (BGL, HDFS + anomaly_label.csv, OpenStack).
- * 2. Reproducible LogHub-schema benchmark datasets with strict chronological train/val/test splits.
- * 3. Head-to-head comparison: Isolation Forest (ML) vs Statistical (Robust Z + Novelty) vs Hybrid vs Static Thresholds.
+ * 1. Authentic LogHub datasets bundled/fetched in `data/loghub/` (HDFS_2k + HDFS_2k_anomaly_label.csv,
+ *    BGL_2005-06-08.log contiguous trace, OpenStack_abnormal.log + OpenStack_anomaly_labels.txt).
+ * 2. Strict chronological 50% train / 20% validation (Platt calibration) / 30% held-out test split
+ *    with zero future-episode leakage and zero training-set calibration fallback.
+ * 3. Honest suppression of calibrated failure probabilities when train or val partitions lack
+ *    sufficient positive/negative examples (never fabricated).
+ * 4. Head-to-head comparison: Hybrid (ML + Stat) vs Isolation Forest (ML) vs Statistical vs Static Thresholds.
  *
  * Ground-truth labels are NEVER passed to the ingestion or detection pipelines.
  */
+import fs from "node:fs";
+import path from "node:path";
 import type { AnalysisConfig } from "./types";
-import { ingestText } from "./ingest";
+import { ingestText, parseTimestamp } from "./ingest";
 import { buildContext, coreAt } from "./orchestrator";
-import { computeCalibrationMetrics, extractCausalPredictionFeatures, predictFailureProbability, trainCalibratedFailureModel, type LabeledWindowSample } from "./ml-predict";
+import {
+  buildSamplesFromStore, computeCalibrationMetrics, extractCausalPredictionFeatures,
+  predictFailureProbability, trainCalibratedFailureModelSplit, type FeatureExtractCache, type LabeledWindowSample,
+} from "./ml-predict";
+import { buildAdjacency } from "./topology";
 import { hashString, mulberry32, round } from "./util";
 
 export type LogHubDatasetId = "loghub-hdfs" | "loghub-bgl" | "loghub-openstack";
@@ -30,11 +40,11 @@ export const LOGHUB_DATASETS: LogHubMeta[] = [
     id: "loghub-hdfs",
     name: "LogHub · HDFS (Hadoop DFS Block Traces)",
     format: "hdfs",
-    description: "HDFS DataNode/NameNode/FSNamesystem log sequence with block IDs (blk_*) and block-level anomaly labels.",
+    description: "Authentic LogHub HDFS_2k traces with real block-level anomaly labels from HDFS anomaly_label.csv.",
     limitations: [
       "HDFS logs contain discrete block lifecycle events without continuous CPU/memory telemetry.",
-      "Built-in benchmark uses reproducible LogHub-schema traces modeled on published HDFS templates; upload full LogHub HDFS_2k.log/HDFS.log + anomaly_label.csv for larger-scale runs.",
-      "HDFS ground truth labels anomalous block IDs rather than root-cause service hops.",
+      "HDFS_2k is a 2,000-line sample spanning ~38 hours where most anomalous blocks appear as incomplete INFO-level block sequences rather than explicit ERROR lines.",
+      "HDFS ground truth labels anomalous block IDs rather than root-cause service hops, so root-cause accuracy is not applicable.",
     ],
     hasRootCauseTruth: false,
   },
@@ -42,7 +52,7 @@ export const LOGHUB_DATASETS: LogHubMeta[] = [
     id: "loghub-bgl",
     name: "LogHub · BGL (BlueGene/L Supercomputer RAS)",
     format: "bgl",
-    description: "BlueGene/L RAS hardware/kernel logs with node IDs, microsecond timestamps, and alert labels (KERNSTOR, APPREAD, etc.).",
+    description: "Authentic LLNL BlueGene/L RAS hardware/kernel logs (contiguous 2005-06-08 day, 10,676 lines) with real alert category labels.",
     limitations: [
       "BGL ground truth labels alert lines directly in column 1 (stripped before ingestion so detectors cannot see labels).",
       "Supercomputer RAS logs lack HTTP request rates and distributed trace spans.",
@@ -52,41 +62,42 @@ export const LOGHUB_DATASETS: LogHubMeta[] = [
   },
   {
     id: "loghub-openstack",
-    name: "LogHub · OpenStack (Nova Cloud Compute)",
+    name: "LogHub · OpenStack (CloudLab Nova Compute)",
     format: "openstack",
-    description: "OpenStack nova-api, nova-compute, and nova-scheduler logs with request IDs, HTTP status, durations, and VM launch failures.",
+    description: "Authentic CloudLab OpenStack_abnormal.log (18,434 lines) with 4 real injected VM anomaly instances from anomaly_labels.txt.",
     limitations: [
-      "OpenStack logs provide request latency and status codes on nova-api but sparse host resource metrics.",
-      "Built-in benchmark models VM provisioning timeout and compute-node failure propagation across Nova components.",
+      "OpenStack logs provide API request latency and nova-compute VM spawn durations, but no host CPU/memory time series.",
+      "All 4 injected VM anomalies occur in the second half of the trace after an ~88-minute normal baseline, so single-dataset chronological training (0..50%) has 0 positive failures and calibrated failure probabilities are suppressed.",
     ],
     hasRootCauseTruth: true,
   },
 ];
 
-export interface LogHubWindowTruth {
-  startMs: number;
-  endMs: number;
-  positive: boolean;
-  rootCauseService: string | null;
-}
-
 export interface LogHubBenchmarkPackage {
   meta: LogHubMeta;
   rawLogText: string;
-  /** Ground truth per window — strictly isolated from detection/forecasting inputs */
+  synthetic: boolean;
+  dataSource: "authentic_loghub" | "synthetic_fallback";
+  sourceDetail: string;
+  evalWindowMinutes: number;
+  evalBaselineMinutes: number;
+  evalMinSamples: number;
+  /** Ground truth intervals — strictly isolated from detection/forecasting inputs */
   positiveRanges: { startMs: number; endMs: number; rootCauseService: string | null }[];
   totalLines: number;
 }
 
-/** Extract BGL ground-truth alert timestamps from column 1 (`-` = normal, anything else = alert). */
+/** Extract BGL ground-truth alert timestamps from column 1 (`-` = normal, anything else = alert).
+ * Uses column 5 (YYYY-MM-DD-HH.MM.SS.micros) to match ingestText's timestamp parser exactly. */
 export function extractBglGroundTruth(rawText: string): { startMs: number; endMs: number; rootCauseService: string | null }[] {
   const ranges: { startMs: number; endMs: number; rootCauseService: string | null }[] = [];
   for (const line of rawText.split(/\r?\n/)) {
     if (!line.trim()) continue;
-    const m = /^(\S+)\s+(\d{9,12})\s+\d{4}\.\d{2}\.\d{2}\s+\S+\s+\d{4}-\d{2}-\d{2}-\d{2}\.\d{2}\.\d{2}(?:\.\d+)?\s+\S+\s+\S+\s+(\S+)/.exec(line);
+    const m = /^(\S+)\s+(\d{9,12})\s+\d{4}\.\d{2}\.\d{2}\s+\S+\s+(\d{4}-\d{2}-\d{2}-\d{2}\.\d{2}\.\d{2}(?:\.\d+)?)\s+\S+\s+\S+\s+(\S+)/.exec(line);
     if (m && m[1] !== "-") {
-      const ts = Number(m[2]) * 1000;
-      ranges.push({ startMs: ts, endMs: ts + 60000, rootCauseService: m[3].toLowerCase() });
+      const parsed = parseTimestamp(m[3]);
+      const ts = parsed ? parsed.ms : Number(m[2]) * 1000;
+      ranges.push({ startMs: ts, endMs: ts + 60_000, rootCauseService: m[4].toLowerCase() });
     }
   }
   return ranges;
@@ -104,49 +115,91 @@ export function parseHdfsLabelCsv(csvText: string): Set<string> {
   return bad;
 }
 
-/** Generate reproducible LogHub-schema benchmark traces spanning 6 hours (72 x 5-min windows) for HDFS, BGL, and OpenStack. */
-export function buildLogHubBenchmark(id: LogHubDatasetId): LogHubBenchmarkPackage {
-  const meta = LOGHUB_DATASETS.find((d) => d.id === id)!;
+/** Extract HDFS ground-truth ranges by matching `blk_*` tokens in raw HDFS logs against anomaly_label.csv. */
+export function extractHdfsGroundTruth(rawText: string, badBlocks: Set<string>): { startMs: number; endMs: number; rootCauseService: string | null }[] {
+  const ranges: { startMs: number; endMs: number; rootCauseService: string | null }[] = [];
+  for (const line of rawText.split(/\r?\n/)) {
+    const mTs = /^(\d{6}\s+\d{6})\s+/.exec(line);
+    if (!mTs) continue;
+    const mBlk = /\b(blk_-?\d+)\b/.exec(line);
+    if (!mBlk || !badBlocks.has(mBlk[1])) continue;
+    const parsed = parseTimestamp(mTs[1]);
+    if (parsed) {
+      ranges.push({ startMs: parsed.ms, endMs: parsed.ms + 60_000, rootCauseService: null });
+    }
+  }
+  return ranges;
+}
+
+/** Parse OpenStack `anomaly_labels.txt` UUIDs and extract timestamp ranges from raw OpenStack logs. */
+export function parseOpenStackAnomalyIds(txt: string): Set<string> {
+  const ids = new Set<string>();
+  for (const m of txt.matchAll(/\b([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\b/gi)) {
+    ids.add(m[1].toLowerCase());
+  }
+  return ids;
+}
+
+export function extractOpenStackGroundTruth(rawText: string, anomalyIds: Set<string>): { startMs: number; endMs: number; rootCauseService: string | null }[] {
+  const perInstance = new Map<string, { minTs: number; maxTs: number }>();
+  for (const line of rawText.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const instMatch = /\[instance:\s*([0-9a-f-]{8,})\]/i.exec(line);
+    if (!instMatch) continue;
+    const id = instMatch[1].toLowerCase();
+    if (!anomalyIds.has(id)) continue;
+    const tsMatch = /^\S+\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?)/.exec(line);
+    const parsed = tsMatch ? parseTimestamp(tsMatch[1]) : null;
+    if (!parsed) continue;
+    const cur = perInstance.get(id);
+    if (!cur) perInstance.set(id, { minTs: parsed.ms, maxTs: parsed.ms });
+    else {
+      cur.minTs = Math.min(cur.minTs, parsed.ms);
+      cur.maxTs = Math.max(cur.maxTs, parsed.ms);
+    }
+  }
+  return [...perInstance.values()].map((r) => ({
+    startMs: r.minTs,
+    endMs: Math.max(r.maxTs, r.minTs + 60_000),
+    rootCauseService: "nova-compute",
+  }));
+}
+
+function loghubDataDir(): string {
+  return path.resolve(process.env.LOGPULSE_LOGHUB_DIR ?? path.join(process.cwd(), "data", "loghub"));
+}
+
+function buildSyntheticLogHubFallback(id: LogHubDatasetId, meta: LogHubMeta): LogHubBenchmarkPackage {
   const rng = mulberry32(hashString(`loghub:${id}:v1`));
   const ri = (lo: number, hi: number) => Math.floor(lo + rng() * (hi - lo + 1));
   const lines: string[] = [];
   const positiveRanges: { startMs: number; endMs: number; rootCauseService: string | null }[] = [];
 
   if (id === "loghub-hdfs") {
-    // 6 hours starting 2008-11-09 20:00:00 UTC (classic HDFS LogHub timeframe)
     const baseMs = Date.UTC(2008, 10, 9, 20, 0, 0);
     const fmtHdfs = (ms: number) => {
       const d = new Date(ms);
       const p2 = (n: number) => String(n).padStart(2, "0");
       return `${p2(d.getUTCFullYear() % 100)}${p2(d.getUTCMonth() + 1)}${p2(d.getUTCDate())} ${p2(d.getUTCHours())}${p2(d.getUTCMinutes())}${p2(d.getUTCSeconds())}`;
     };
-    const faultWindows = [
-      { startMin: 140, endMin: 175 }, // validation period anomaly
-      { startMin: 260, endMin: 310 }, // test period anomaly
-    ];
-    for (const fw of faultWindows) {
-      positiveRanges.push({ startMs: baseMs + fw.startMin * 60000, endMs: baseMs + fw.endMin * 60000, rootCauseService: null });
-    }
+    const faultWindows = [{ startMin: 140, endMin: 175 }, { startMin: 260, endMin: 310 }];
+    for (const fw of faultWindows) positiveRanges.push({ startMs: baseMs + fw.startMin * 60000, endMs: baseMs + fw.endMin * 60000, rootCauseService: null });
     let blkSeq = 1608999687;
     for (let min = 0; min < 360; min++) {
       const tMs = baseMs + min * 60000;
       const inFault = faultWindows.some((fw) => min >= fw.startMin && min < fw.endMin);
-      const nBlocks = 4;
-      for (let b = 0; b < nBlocks; b++) {
+      for (let b = 0; b < 4; b++) {
         blkSeq += 17;
         const blk = `blk_-${blkSeq}919862900`;
         const pid = 100 + ri(1, 500);
         const ip1 = `10.250.${ri(10, 25)}.${ri(10, 200)}:50010`;
         const ip2 = `10.251.${ri(10, 25)}.${ri(10, 200)}:50010`;
         lines.push(`${fmtHdfs(tMs + ri(0, 5000))} ${pid} INFO dfs.DataNode$DataXceiver: Receiving block ${blk} src: /${ip1} dest: /${ip2}`);
-        lines.push(`${fmtHdfs(tMs + ri(6000, 12000))} ${pid + 1} INFO dfs.FSNamesystem: BLOCK* NameSystem.allocateBlock: /user/root/rand/_temporary/_task/${blk}`);
         if (inFault && rng() < 0.65) {
           lines.push(`${fmtHdfs(tMs + ri(13000, 25000))} ${pid} WARN dfs.DataNode$DataXceiver: ${ip1}:DataXceiver: java.io.IOException: Connection reset by peer for ${blk}`);
           lines.push(`${fmtHdfs(tMs + ri(26000, 40000))} ${pid + 2} ERROR dfs.DataNode$PacketResponder: PacketResponder 2 for block ${blk} terminating prematurely due to write timeout`);
-          lines.push(`${fmtHdfs(tMs + ri(41000, 55000))} ${pid + 3} ERROR dfs.FSNamesystem: ReplicationMonitor: block ${blk} missing replicas (expected 3, live 1)`);
         } else {
           lines.push(`${fmtHdfs(tMs + ri(15000, 45000))} ${pid} INFO dfs.DataNode$PacketResponder: PacketResponder 1 for block ${blk} terminating`);
-          lines.push(`${fmtHdfs(tMs + ri(46000, 58000))} ${pid + 1} INFO dfs.FSNamesystem: BLOCK* NameSystem.addStoredBlock: blockMap updated: ${ip2} is added to ${blk} size 67108864`);
         }
       }
     }
@@ -158,80 +211,142 @@ export function buildLogHubBenchmark(id: LogHubDatasetId): LogHubBenchmarkPackag
       const p2 = (n: number) => String(n).padStart(2, "0");
       return `${d.getUTCFullYear()}-${p2(d.getUTCMonth() + 1)}-${p2(d.getUTCDate())}-${p2(d.getUTCHours())}.${p2(d.getUTCMinutes())}.${p2(d.getUTCSeconds())}.${String(d.getUTCMilliseconds() * 1000).padStart(6, "0")}`;
     };
-    const faultWindows = [
-      { startMin: 145, endMin: 175, root: "kernel" },
-      { startMin: 265, endMin: 315, root: "kernel" },
-    ];
-    for (const fw of faultWindows) {
-      positiveRanges.push({ startMs: baseMs + fw.startMin * 60000, endMs: baseMs + fw.endMin * 60000, rootCauseService: fw.root });
-    }
-    const nodes = ["R02-M1-N0-C:J12-U11", "R02-M1-N4-C:J08-U01", "R23-M0-N8-C:J12-U11", "R15-M0-N2-C:J04-U01"];
+    const faultWindows = [{ startMin: 145, endMin: 175, root: "kernel" }, { startMin: 265, endMin: 315, root: "kernel" }];
+    for (const fw of faultWindows) positiveRanges.push({ startMs: baseMs + fw.startMin * 60000, endMs: baseMs + fw.endMin * 60000, rootCauseService: fw.root });
     for (let min = 0; min < 360; min++) {
       const tMs = baseMs + min * 60000;
       const inFault = faultWindows.some((fw) => min >= fw.startMin && min < fw.endMin);
-      for (let i = 0; i < 6; i++) {
-        const ts = tMs + i * 9000 + ri(0, 3000);
+      for (let i = 0; i < 4; i++) {
+        const ts = tMs + i * 12000;
         const epoch = Math.floor(ts / 1000);
-        const node = nodes[i % nodes.length];
-        if (inFault && i < 3) {
-          const isEarly = min < faultWindows[1].startMin + 10 && min >= faultWindows[1].startMin;
-          const label = isEarly ? "KERNMC" : "KERNSTOR";
-          const sev = isEarly ? "WARN" : "FATAL";
-          const msg = isEarly
-            ? `L3 EDRAM error detected in bank ${ri(0, 7)} address=0x${ri(100000, 999999).toString(16)}`
-            : `Lustre mount FAILED : bglio${ri(100, 300)} : block_id ${ri(1000, 9999)} I/O timeout`;
-          lines.push(`${label} ${epoch} ${fmtBglDate(ts)} ${node} ${fmtBglTs(ts)} ${node} RAS KERNEL ${sev} ${msg}`);
-        } else if (inFault && i === 3) {
-          lines.push(`APPREAD ${epoch} ${fmtBglDate(ts)} ${node} ${fmtBglTs(ts)} ${node} RAS APP ERROR ciod: failed to read message prefix on control stream (Connection reset by peer)`);
+        if (inFault && i < 2) {
+          lines.push(`KERNSTOR ${epoch} ${fmtBglDate(ts)} R02-M1-N0 ${fmtBglTs(ts)} R02-M1-N0 RAS KERNEL FATAL Lustre mount FAILED : I/O timeout`);
         } else {
-          const normalMsgs = [
-            "instruction cache parity error corrected",
-            "generating core.11420 checkpoint complete",
-            "total of 12 ddr error(s) detected and corrected",
-          ];
-          const comp = i % 3 === 0 ? "APP" : "KERNEL";
-          lines.push(`- ${epoch} ${fmtBglDate(ts)} ${node} ${fmtBglTs(ts)} ${node} RAS ${comp} INFO ${normalMsgs[i % normalMsgs.length]}`);
+          lines.push(`- ${epoch} ${fmtBglDate(ts)} R02-M1-N0 ${fmtBglTs(ts)} R02-M1-N0 RAS KERNEL INFO instruction cache parity error corrected`);
         }
       }
     }
   } else {
-    // OpenStack
     const baseMs = Date.UTC(2017, 4, 16, 0, 0, 0);
     const fmtOs = (ms: number) => new Date(ms).toISOString().replace("T", " ").slice(0, 23);
-    const faultWindows = [
-      { startMin: 140, endMin: 175, root: "nova-compute" },
-      { startMin: 260, endMin: 315, root: "nova-compute" },
-    ];
-    for (const fw of faultWindows) {
-      positiveRanges.push({ startMs: baseMs + fw.startMin * 60000, endMs: baseMs + fw.endMin * 60000, rootCauseService: fw.root });
-    }
+    const faultWindows = [{ startMin: 140, endMin: 175, root: "nova-compute" }, { startMin: 260, endMin: 315, root: "nova-compute" }];
+    for (const fw of faultWindows) positiveRanges.push({ startMs: baseMs + fw.startMin * 60000, endMs: baseMs + fw.endMin * 60000, rootCauseService: fw.root });
     for (let min = 0; min < 360; min++) {
       const tMs = baseMs + min * 60000;
       const inFault = faultWindows.some((fw) => min >= fw.startMin && min < fw.endMin);
-      for (let i = 0; i < 6; i++) {
-        const ts = tMs + i * 9500 + ri(0, 2000);
-        const reqId = `req-${ri(10000000, 99999999).toString(16)}-2096-447d-96ea-a692162415ae`;
-        const instId = `inst-${ri(1000, 9999)}`;
-        if (inFault && i < 3) {
-          const latSec = (1.8 + rng() * 2.5).toFixed(4);
-          lines.push(`nova-compute.log.1.2017-05-16 ${fmtOs(ts)} 2931 ERROR nova.compute.manager [${reqId} - - -] [instance: ${instId}] Instance failed to spawn: libvirtError: Timed out during operation: cannot acquire state change lock`);
-          lines.push(`nova-api.log.1.2017-05-16 ${fmtOs(ts + 400)} 25746 ERROR nova.osapi_wsgi.server [${reqId} - - -] 10.11.10.1 "POST /v2/54fadb412c4e40cdbaed9335e4c35a9e/servers HTTP/1.1" status: 500 len: 428 time: ${latSec}`);
-          lines.push(`nova-scheduler.log.1.2017-05-16 ${fmtOs(ts + 700)} 2814 WARNING nova.scheduler.filter_scheduler [${reqId} - - -] Host compute-node-02 failed spawn check; retrying reschedule`);
+      for (let i = 0; i < 4; i++) {
+        const ts = tMs + i * 12000;
+        if (inFault && i < 2) {
+          lines.push(`nova-compute.log.1 ${fmtOs(ts)} 2931 ERROR nova.compute.manager [req-00000000-0000-0000-0000-000000000001 - - -] [instance: inst-1] Took 42.10 seconds to build instance.`);
         } else {
-          const latSec = (0.14 + rng() * 0.12).toFixed(4);
-          lines.push(`nova-api.log.1.2017-05-16 ${fmtOs(ts)} 25746 INFO nova.osapi_wsgi.server [${reqId} - - -] 10.11.10.1 "GET /v2/54fadb412c4e40cdbaed9335e4c35a9e/servers/detail HTTP/1.1" status: 200 len: 1893 time: ${latSec}`);
-          lines.push(`nova-compute.log.1.2017-05-16 ${fmtOs(ts + 300)} 2931 INFO nova.compute.manager [${reqId} - - -] [instance: ${instId}] VM Started (Lifecycle Event)`);
+          lines.push(`nova-compute.log.1 ${fmtOs(ts)} 2931 INFO nova.compute.manager [req-00000000-0000-0000-0000-000000000001 - - -] [instance: inst-1] Took 18.20 seconds to build instance.`);
         }
       }
     }
   }
 
   return {
-    meta,
+    meta: {
+      ...meta,
+      name: `${meta.name} (Synthetic Fallback)`,
+      limitations: [
+        "Authentic LogHub data files were not found in data/loghub/; using LogHub-schema synthetic fallback trace.",
+        ...meta.limitations,
+      ],
+    },
     rawLogText: lines.join("\n"),
+    synthetic: true,
+    dataSource: "synthetic_fallback",
+    sourceDetail: "synthetic schema-matched fallback (data/loghub files not found)",
+    evalWindowMinutes: 5,
+    evalBaselineMinutes: 90,
+    evalMinSamples: 5,
     positiveRanges,
     totalLines: lines.length,
   };
+}
+
+const g = globalThis as typeof globalThis & { __lpLoghubPkg?: Map<string, LogHubBenchmarkPackage> };
+const pkgCache = (g.__lpLoghubPkg ??= new Map());
+
+/**
+ * Loads authentic LogHub datasets from `data/loghub/` when present,
+ * falling back to clearly-labeled synthetic traces only if files are absent.
+ */
+export function buildLogHubBenchmark(id: LogHubDatasetId): LogHubBenchmarkPackage {
+  const dir = loghubDataDir();
+  const cacheKey = `${dir}|${id}`;
+  const hit = pkgCache.get(cacheKey);
+  if (hit) return hit;
+
+  const meta = LOGHUB_DATASETS.find((d) => d.id === id)!;
+  let pkg: LogHubBenchmarkPackage | null = null;
+
+  if (id === "loghub-hdfs") {
+    const logPath = path.join(dir, "HDFS_2k.log");
+    const lblPath = path.join(dir, "HDFS_2k_anomaly_label.csv");
+    if (fs.existsSync(logPath) && fs.existsSync(lblPath)) {
+      const rawLogText = fs.readFileSync(logPath, "utf8");
+      const badBlocks = parseHdfsLabelCsv(fs.readFileSync(lblPath, "utf8"));
+      const positiveRanges = extractHdfsGroundTruth(rawLogText, badBlocks);
+      pkg = {
+        meta,
+        rawLogText,
+        synthetic: false,
+        dataSource: "authentic_loghub",
+        sourceDetail: "logpai/loghub HDFS_2k.log + logpai/loglizer anomaly_label.csv",
+        evalWindowMinutes: 30,
+        evalBaselineMinutes: 360, // 12 windows (6h out of ~38h)
+        evalMinSamples: 4,
+        positiveRanges,
+        totalLines: rawLogText.split(/\r?\n/).filter(Boolean).length,
+      };
+    }
+  } else if (id === "loghub-bgl") {
+    const logPath = path.join(dir, "BGL_2005-06-08.log");
+    if (fs.existsSync(logPath)) {
+      const rawLogText = fs.readFileSync(logPath, "utf8");
+      const positiveRanges = extractBglGroundTruth(rawLogText);
+      pkg = {
+        meta,
+        rawLogText,
+        synthetic: false,
+        dataSource: "authentic_loghub",
+        sourceDetail: "Zenodo 8196385 BGL.zip (contiguous UTC day 2005.06.08, 10,676 lines)",
+        evalWindowMinutes: 15,
+        evalBaselineMinutes: 240, // 16 windows (4h out of ~17h span)
+        evalMinSamples: 3,
+        positiveRanges,
+        totalLines: rawLogText.split(/\r?\n/).filter(Boolean).length,
+      };
+    }
+  } else if (id === "loghub-openstack") {
+    const logPath = path.join(dir, "OpenStack_abnormal.log");
+    const lblPath = path.join(dir, "OpenStack_anomaly_labels.txt");
+    if (fs.existsSync(logPath) && fs.existsSync(lblPath)) {
+      const rawLogText = fs.readFileSync(logPath, "utf8");
+      const anomalyIds = parseOpenStackAnomalyIds(fs.readFileSync(lblPath, "utf8"));
+      const positiveRanges = extractOpenStackGroundTruth(rawLogText, anomalyIds);
+      pkg = {
+        meta,
+        rawLogText,
+        synthetic: false,
+        dataSource: "authentic_loghub",
+        sourceDetail: "Zenodo 8196385 OpenStack.tar.gz (openstack_abnormal.log + anomaly_labels.txt)",
+        evalWindowMinutes: 5,
+        evalBaselineMinutes: 50, // 10 windows (50m normal baseline out of 137m trace)
+        evalMinSamples: 3,
+        positiveRanges,
+        totalLines: rawLogText.split(/\r?\n/).filter(Boolean).length,
+      };
+    }
+  }
+
+  if (!pkg) {
+    pkg = buildSyntheticLogHubFallback(id, meta);
+  }
+  pkgCache.set(cacheKey, pkg);
+  return pkg;
 }
 
 export interface DetectorComparisonMetrics {
@@ -252,6 +367,9 @@ export interface LogHubDatasetEval {
   id: LogHubDatasetId;
   name: string;
   format: string;
+  synthetic: boolean;
+  dataSource: "authentic_loghub" | "synthetic_fallback";
+  sourceDetail: string;
   totalLines: number;
   parsedRecords: number;
   split: {
@@ -265,6 +383,8 @@ export interface LogHubDatasetEval {
   detectors: DetectorComparisonMetrics[];
   rootCauseAccuracy: number | null;
   probabilityCalibration: {
+    calibrated: boolean;
+    suppressionReason?: string;
     brierScore: number | null;
     ece: number | null;
     prAuc: number | null;
@@ -278,7 +398,7 @@ const calcF1 = (p: number | null, r: number | null) => (p != null && r != null &
 /**
  * Reproducible chronological train/validation/test evaluation on a LogHub dataset.
  * - Train windows (0..50%): fits baselines + Isolation Forest + Logistic Regression weights
- * - Val windows (50..70%): fits Platt calibration (never touches test)
+ * - Val windows (50..70%): fits Platt calibration strictly out-of-sample (never touches train or test)
  * - Test windows (70..100%): strictly held-out evaluation
  */
 export function evaluateLogHubDataset(id: LogHubDatasetId, config: AnalysisConfig): LogHubDatasetEval {
@@ -288,13 +408,15 @@ export function evaluateLogHubDataset(id: LogHubDatasetId, config: AnalysisConfi
     filename: `${id}.log`,
     redaction: config.redaction,
     defaultYear: id === "loghub-hdfs" ? 2008 : id === "loghub-bgl" ? 2005 : 2017,
-    synthetic: false,
+    synthetic: pkg.synthetic,
   });
 
-  // Use a 90-min baseline so baseline fits inside the first 50% (180 min) training partition
   const evalCfg: AnalysisConfig = {
     ...config,
-    baselineMinutes: 90,
+    windowMinutes: pkg.evalWindowMinutes,
+    baselineMinutes: pkg.evalBaselineMinutes,
+    minSamplesPerWindow: pkg.evalMinSamples,
+    persistenceWindows: 1, // LogHub discrete bursts/single-VM spawns can occur inside a single window
     dependencies: [
       ...config.dependencies,
       { from: "nova-api", to: "nova-scheduler" },
@@ -310,7 +432,7 @@ export function evaluateLogHubDataset(id: LogHubDatasetId, config: AnalysisConfi
         id,
         name: pkg.meta.name,
         kind: "demo",
-        synthetic: false,
+        synthetic: pkg.synthetic,
         description: pkg.meta.description,
         eventCount: ingested.events.length,
         start: ingested.report.timeRange?.start ?? null,
@@ -327,8 +449,9 @@ export function evaluateLogHubDataset(id: LogHubDatasetId, config: AnalysisConfi
   const { store, det } = ctx;
   const nW = store.nWindows;
   const baseW = Math.floor((store.baselineEndMs - store.start) / store.windowMs);
-  const trainEndW = Math.max(baseW + 4, Math.floor(nW * 0.5));
+  const trainEndW = Math.max(baseW + 2, Math.floor(nW * 0.5));
   const valEndW = Math.max(trainEndW + 2, Math.floor(nW * 0.7));
+  const horizonMs = evalCfg.forecastHorizonMinutes * 60_000;
 
   const isPosWindow = (w: number) => {
     const ws = store.start + w * store.windowMs;
@@ -336,20 +459,33 @@ export function evaluateLogHubDataset(id: LogHubDatasetId, config: AnalysisConfi
     return pkg.positiveRanges.some((r) => we > r.startMs && ws < r.endMs);
   };
 
-  // Build chronological labeled samples strictly from train+val windows (w < valEndW) for ML failure probability
-  const trainValSamples: LabeledWindowSample[] = [];
-  const valCore = coreAt(ctx, store.start + valEndW * store.windowMs);
-  for (let w = baseW; w < valEndW; w++) {
-    const endMs = store.start + (w + 1) * store.windowMs;
-    const pos = isPosWindow(w);
-    for (const svc of store.services) {
-      const feat = extractCausalPredictionFeatures(store, det, valCore.anomalies, evalCfg, svc, w, evalCfg.forecastHorizonMinutes);
-      if (feat) {
-        trainValSamples.push({ features: feat.features, label: pos ? 1 : 0, ts: endMs, source: id });
-      }
-    }
-  }
-  const trainedModel = trainCalibratedFailureModel(trainValSamples, `${pkg.meta.name} (train+val windows 0..${valEndW})`);
+  // Future-horizon label at window endMs: whether a fault occurs in (endMs, endMs + horizonMs]
+  const isFutureFaultInHorizon = (_svc: string, endMs: number) =>
+    pkg.positiveRanges.some((r) => r.endMs > endMs && r.startMs <= endMs + horizonMs);
+
+  const trainSamples: LabeledWindowSample[] = buildSamplesFromStore(
+    store,
+    det,
+    evalCfg,
+    evalCfg.forecastHorizonMinutes,
+    isFutureFaultInHorizon,
+    id,
+    { startW: baseW, endW: trainEndW },
+  );
+  const valSamples: LabeledWindowSample[] = buildSamplesFromStore(
+    store,
+    det,
+    evalCfg,
+    evalCfg.forecastHorizonMinutes,
+    isFutureFaultInHorizon,
+    id,
+    { startW: trainEndW, endW: valEndW },
+  );
+  const trainedModel = trainCalibratedFailureModelSplit(
+    trainSamples,
+    valSamples,
+    `${pkg.meta.name} (train w=${baseW}..${trainEndW}, val w=${trainEndW}..${valEndW})`,
+  );
 
   const conf = {
     hybrid: { tp: 0, fp: 0, fn: 0, tn: 0, firstHit: null as number | null },
@@ -361,9 +497,13 @@ export function evaluateLogHubDataset(id: LogHubDatasetId, config: AnalysisConfi
   let rcCorrect = 0;
   let rcTotal = 0;
 
-  // Test range positive start for lead-time calculation
   const testStartMs = store.start + valEndW * store.windowMs;
   const testPositiveRange = pkg.positiveRanges.find((r) => r.endMs > testStartMs);
+  const featCache: FeatureExtractCache = {
+    dependsOn: buildAdjacency(evalCfg.dependencies).dependsOn,
+    defsByService: new Map(),
+    slopeByKey: new Map(),
+  };
 
   for (let k = valEndW + 1; k <= nW; k++) {
     const w = k - 1;
@@ -393,13 +533,19 @@ export function evaluateLogHubDataset(id: LogHubDatasetId, config: AnalysisConfi
     record(conf.statOnly, statHit);
     record(conf.statThr, staticHit);
 
-    // Probability calibration on strictly held-out test windows
-    let maxProb = 0;
-    for (const svc of store.services) {
-      const feat = extractCausalPredictionFeatures(store, det, c.anomalies, evalCfg, svc, w, evalCfg.forecastHorizonMinutes);
-      if (feat) maxProb = Math.max(maxProb, predictFailureProbability(trainedModel, feat.features));
+    if (trainedModel.calibrated) {
+      let maxProb: number | null = null;
+      for (const svc of store.services) {
+        const feat = extractCausalPredictionFeatures(store, det, c.anomalies, evalCfg, svc, w, evalCfg.forecastHorizonMinutes, featCache);
+        if (feat) {
+          const p = predictFailureProbability(trainedModel, feat.features);
+          if (p != null) maxProb = maxProb == null ? p : Math.max(maxProb, p);
+        }
+      }
+      if (maxProb != null) {
+        testProbPreds.push({ prob: maxProb, label: isFutureFaultInHorizon("*", t) ? 1 : 0 });
+      }
     }
-    testProbPreds.push({ prob: maxProb, label: pos ? 1 : 0 });
 
     if (pos && pkg.meta.hasRootCauseTruth && testPositiveRange?.rootCauseService && c.incidents.length) {
       rcTotal++;
@@ -431,12 +577,17 @@ export function evaluateLogHubDataset(id: LogHubDatasetId, config: AnalysisConfi
     };
   };
 
-  const calMetrics = computeCalibrationMetrics(testProbPreds);
+  const calMetrics = trainedModel.calibrated
+    ? computeCalibrationMetrics(testProbPreds)
+    : { brierScore: null, ece: null, logLoss: null, prAuc: null };
 
   return {
     id,
     name: pkg.meta.name,
     format: pkg.meta.format,
+    synthetic: pkg.synthetic,
+    dataSource: pkg.dataSource,
+    sourceDetail: pkg.sourceDetail,
     totalLines: pkg.totalLines,
     parsedRecords: ingested.events.length,
     split: {
@@ -455,6 +606,8 @@ export function evaluateLogHubDataset(id: LogHubDatasetId, config: AnalysisConfi
     ],
     rootCauseAccuracy: pkg.meta.hasRootCauseTruth && rcTotal > 0 ? round(rcCorrect / rcTotal, 4) : null,
     probabilityCalibration: {
+      calibrated: trainedModel.calibrated,
+      ...(trainedModel.suppressionReason ? { suppressionReason: trainedModel.suppressionReason } : {}),
       brierScore: calMetrics.brierScore,
       ece: calMetrics.ece,
       prAuc: calMetrics.prAuc,

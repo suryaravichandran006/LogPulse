@@ -1,7 +1,7 @@
 /**
  * LogPulse AI versioned API (/api/v1).
- * Enforces server-side authentication, RBAC, multi-tenant org isolation, rate limiting,
- * audit logging, secret redaction, and safe advisory-only endpoints.
+ * Enforces server-side authentication, RBAC, multi-tenant org isolation, CSRF protection,
+ * distributed rate limiting, request-size bounds, audit redaction, and safe advisory endpoints.
  */
 import crypto from "node:crypto";
 import type { NextRequest } from "next/server";
@@ -9,18 +9,23 @@ import { getStore } from "@/db/provider";
 import type { UserRole } from "@/db/store";
 import { answerQuestionAsync } from "@/lib/engine/advisor";
 import { DEMO_DEFAULT_ID, demoScenarioId, getScenarioTruth } from "@/lib/engine/demo";
-import { anomaliesCsv, incidentMarkdown, predictionsCsv, toCsv } from "@/lib/engine/exporters";
+import { anomaliesCsv, incidentMarkdown, predictionsCsv, sanitizeJsonExport, toCsv } from "@/lib/engine/exporters";
+import { availableWindows } from "@/lib/engine/features";
 import { IngestError, LIMITS, previewText, type Mapping } from "@/lib/engine/ingest";
 import { getLlmConfig } from "@/lib/engine/llm";
 import { analyzeAt, coreAt, type PipelineContext } from "@/lib/engine/orchestrator";
-import { availableWindows } from "@/lib/engine/features";
+import { redact } from "@/lib/engine/redact";
 import type { AnalysisResult, LogEvent } from "@/lib/engine/types";
 import * as app from "@/lib/server/app";
 import {
-  authenticateCredentials, authenticateRequest, clearSessionCookieHeader, clientIp,
-  createPkcePair, getOidcConfig, hasPermission, isDemoAuthEnabled, issueSession, OIDC_COOKIE,
-  sealOidcTx, sessionCookieHeader, unsealOidcTx, type AuthContext, type Permission,
+  authenticateCredentials, authenticateRequest, clearSessionCookieHeaders, clientIp,
+  createPkcePair, csrfTokenForSession, fetchOidcDiscovery, getOidcConfig, hasPermission,
+  isDemoAuthEnabled, isSecureRequest, issueSession, OIDC_COOKIE, sealOidcTx,
+  sessionCookieHeaders, unsealOidcTx, verifyOidcIdToken, verifyOriginAndCsrf,
+  type AuthContext, type Permission,
 } from "@/lib/server/auth";
+import { logger, sanitizeForAudit } from "@/lib/server/logger";
+import { getMetricsSnapshot, incCounter, recordHttpMetric } from "@/lib/server/metrics";
 import { checkRateLimit } from "@/lib/server/rate-limit";
 
 class HttpError extends Error {
@@ -29,10 +34,24 @@ class HttpError extends Error {
   }
 }
 
-const json = (data: unknown, status = 200, headers: Record<string, string> = {}) =>
-  Response.json(data, { status, headers });
-const fail = (status: number, code: string, message: string, headers: Record<string, string> = {}) =>
-  json({ error: { code, message } }, status, headers);
+const SECURITY_HEADERS: Record<string, string> = {
+  "X-Content-Type-Options": "nosniff",
+  "X-Frame-Options": "DENY",
+  "Referrer-Policy": "strict-origin-when-cross-origin",
+  "Cache-Control": "no-store",
+};
+
+function makeHeaders(extra: Record<string, string> = {}, cookies: string[] = []): Headers {
+  const h = new Headers({ ...SECURITY_HEADERS, ...extra });
+  for (const c of cookies) h.append("Set-Cookie", c);
+  return h;
+}
+
+const json = (data: unknown, status = 200, extra: Record<string, string> = {}, cookies: string[] = []) =>
+  Response.json(data, { status, headers: makeHeaders(extra, cookies) });
+
+const fail = (status: number, code: string, message: string, extra: Record<string, string> = {}) =>
+  json({ error: { code, message } }, status, extra);
 
 const num = (v: string | null, d: number | null = null) => {
   if (v == null || v === "") return d;
@@ -40,8 +59,50 @@ const num = (v: string | null, d: number | null = null) => {
   return Number.isFinite(n) ? n : d;
 };
 
+const MAX_JSON_BODY = 64 * 1024;
+const MAX_UPLOAD_BODY = Math.ceil(LIMITS.maxBytes * 1.4);
+
+function hasDangerousKeys(obj: unknown, depth = 0): boolean {
+  if (!obj || typeof obj !== "object" || depth > 8) return false;
+  if (Array.isArray(obj)) return obj.some((x) => hasDangerousKeys(x, depth + 1));
+  for (const key of Object.keys(obj as Record<string, unknown>)) {
+    if (key === "__proto__" || key === "constructor" || key === "prototype") return true;
+    if (Object.prototype.hasOwnProperty.call(obj, key)) {
+      if (hasDangerousKeys((obj as Record<string, unknown>)[key], depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+async function readJsonBody<T extends Record<string, unknown>>(req: NextRequest, maxBytes = MAX_JSON_BODY): Promise<T> {
+  const lenHdr = req.headers.get("content-length");
+  if (lenHdr && Number(lenHdr) > maxBytes) {
+    throw new HttpError(413, "payload_too_large", `Request payload exceeds ${Math.round(maxBytes / 1024)} KB limit`);
+  }
+  const raw = await req.text();
+  if (Buffer.byteLength(raw, "utf8") > maxBytes) {
+    throw new HttpError(413, "payload_too_large", `Request payload exceeds ${Math.round(maxBytes / 1024)} KB limit`);
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    throw new HttpError(400, "invalid_json", "Request body must be valid JSON");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new HttpError(400, "invalid_body", "JSON object body required");
+  }
+  if (hasDangerousKeys(parsed)) {
+    throw new HttpError(400, "invalid_body", "Disallowed object property key");
+  }
+  return parsed as T;
+}
+
 function requireAuth(auth: AuthContext | null): AuthContext {
-  if (!auth) throw new HttpError(401, "unauthorized", "Authentication required. Sign in via /api/v1/auth/login.");
+  if (!auth) {
+    incCounter("authFailures");
+    throw new HttpError(401, "unauthorized", "Authentication required. Sign in via /api/v1/auth/login.");
+  }
   return auth;
 }
 
@@ -51,6 +112,14 @@ function requirePerm(auth: AuthContext | null, perm: Permission): AuthContext {
     throw new HttpError(403, "forbidden", `Role "${ctx.role}" lacks permission "${perm}".`);
   }
   return ctx;
+}
+
+function enforceCsrf(req: NextRequest, auth: AuthContext | null) {
+  const res = verifyOriginAndCsrf(req, auth);
+  if (!res.ok) {
+    incCounter("csrfRejected");
+    throw new HttpError(403, "csrf_failed", res.reason ?? "CSRF validation failed");
+  }
 }
 
 async function audit(
@@ -64,6 +133,9 @@ async function audit(
 ) {
   try {
     const store = await getStore();
+    const safeResourceId = resourceId
+      ? redact(resourceId.slice(0, 120), { emails: false, customPatterns: [] }).text
+      : null;
     await store.appendAudit({
       orgId: auth?.orgId ?? "org-default",
       actorId: auth?.user.id ?? null,
@@ -71,10 +143,10 @@ async function audit(
       actorRole: auth?.role ?? null,
       action,
       resourceType,
-      resourceId,
+      resourceId: safeResourceId,
       status,
       ip: clientIp(req),
-      details,
+      details: sanitizeForAudit(details),
     });
   } catch {
     /* audit is best-effort so core safety checks never crash */
@@ -95,8 +167,8 @@ async function load(url: URL, orgId: string) {
 }
 
 function page<T>(items: T[], url: URL, defSize = 50) {
-  const pageNo = Math.max(1, num(url.searchParams.get("page"), 1) ?? 1);
-  const size = Math.min(500, Math.max(1, num(url.searchParams.get("pageSize"), defSize) ?? defSize));
+  const pageNo = Math.max(1, Math.min(10_000, Math.floor(num(url.searchParams.get("page"), 1) ?? 1)));
+  const size = Math.min(500, Math.max(1, Math.floor(num(url.searchParams.get("pageSize"), defSize) ?? defSize)));
   return { items: items.slice((pageNo - 1) * size, pageNo * size), total: items.length, page: pageNo, pageSize: size };
 }
 
@@ -111,6 +183,17 @@ function parseQuery(q: string) {
     else free.push(t.replace(/^"|"$/g, "").toLowerCase());
   }
   return { f, free };
+}
+
+function lowerBoundTs(events: LogEvent[], target: number): number {
+  let lo = 0;
+  let hi = events.length;
+  while (lo < hi) {
+    const mid = (lo + hi) >> 1;
+    if (events[mid].timestamp < target) lo = mid + 1;
+    else hi = mid;
+  }
+  return lo;
 }
 
 function queryLogs(ctx: PipelineContext, res: AnalysisResult, url: URL) {
@@ -137,37 +220,42 @@ function queryLogs(ctx: PipelineContext, res: AnalysisResult, url: URL) {
     const includeMetrics = p.get("includeMetrics") === "1";
     const wins = res.anomalies.filter((a) => a.severity !== "info");
     const incs = res.incidents;
-    list = ctx.input.events.filter((e) => {
-      if (e.timestamp > to || e.timestamp < from) return false;
-      if (e.event_type === "metric" && !includeMetrics) return false;
-      if (sev.length && !sev.includes(e.severity)) return false;
-      if (svc.length && !svc.includes(e.service_name)) return false;
-      if (comp && e.component !== comp) return false;
-      if (code && (e.error_code ?? "").toLowerCase() !== code) return false;
-      if (trace && !(e.trace_id ?? "").toLowerCase().includes(trace)) return false;
-      if (tpl && e.template_id !== tpl) return false;
-      if (f.service && !f.service.some((v) => e.service_name.toLowerCase().includes(v))) return false;
-      if (f.severity && !f.severity.some((v) => v.split(",").includes(e.severity))) return false;
-      if (f.message && !f.message.every((v) => e.message.toLowerCase().includes(v))) return false;
-      if (f.trace && !f.trace.some((v) => (e.trace_id ?? "").toLowerCase().includes(v))) return false;
-      if (f.component && !f.component.some((v) => (e.component ?? "").toLowerCase() === v)) return false;
-      if (f.code && !f.code.some((v) => (e.error_code ?? "").toLowerCase() === v)) return false;
-      if (f.template && !f.template.some((v) => e.template_id.toLowerCase() === v)) return false;
-      if (f.host && !f.host.some((v) => (e.host ?? "").toLowerCase().includes(v))) return false;
-      if (f.type && !f.type.some((v) => e.event_type === v)) return false;
-      if (free.length && !free.every((v) => e.message.toLowerCase().includes(v) || e.service_name.toLowerCase().includes(v))) return false;
-      if (anomalyOnly && !(e.severity !== "info" && e.severity !== "debug" && wins.some((a) => a.service === e.service_name && e.timestamp >= a.startMs && e.timestamp <= a.endMs))) return false;
-      if (incidentOnly && !(e.severity !== "info" && e.severity !== "debug" && incs.some((i) => i.affectedServices.includes(e.service_name) && e.timestamp >= i.firstObservedMs && e.timestamp <= i.lastObservedMs + 300000))) return false;
-      return true;
-    });
+    const startIdx = Number.isFinite(from) ? lowerBoundTs(ctx.input.events, from) : 0;
+    list = [];
+    for (let idx = startIdx; idx < ctx.input.events.length; idx++) {
+      const e = ctx.input.events[idx];
+      if (e.timestamp > to) break;
+      if (e.event_type === "metric" && !includeMetrics) continue;
+      if (sev.length && !sev.includes(e.severity)) continue;
+      if (svc.length && !svc.includes(e.service_name)) continue;
+      if (comp && e.component !== comp) continue;
+      if (code && (e.error_code ?? "").toLowerCase() !== code) continue;
+      if (trace && !(e.trace_id ?? "").toLowerCase().includes(trace)) continue;
+      if (tpl && e.template_id !== tpl) continue;
+      if (f.service && !f.service.some((v) => e.service_name.toLowerCase().includes(v))) continue;
+      if (f.severity && !f.severity.some((v) => v.split(",").includes(e.severity))) continue;
+      if (f.message && !f.message.every((v) => e.message.toLowerCase().includes(v))) continue;
+      if (f.trace && !f.trace.some((v) => (e.trace_id ?? "").toLowerCase().includes(v))) continue;
+      if (f.component && !f.component.some((v) => (e.component ?? "").toLowerCase() === v)) continue;
+      if (f.code && !f.code.some((v) => (e.error_code ?? "").toLowerCase() === v)) continue;
+      if (f.template && !f.template.some((v) => e.template_id.toLowerCase() === v)) continue;
+      if (f.host && !f.host.some((v) => (e.host ?? "").toLowerCase().includes(v))) continue;
+      if (f.type && !f.type.some((v) => e.event_type === v)) continue;
+      if (free.length && !free.every((v) => e.message.toLowerCase().includes(v) || e.service_name.toLowerCase().includes(v))) continue;
+      if (anomalyOnly && !(e.severity !== "info" && e.severity !== "debug" && wins.some((a) => a.service === e.service_name && e.timestamp >= a.startMs && e.timestamp <= a.endMs))) continue;
+      if (incidentOnly && !(e.severity !== "info" && e.severity !== "debug" && incs.some((i) => i.affectedServices.includes(e.service_name) && e.timestamp >= i.firstObservedMs && e.timestamp <= i.lastObservedMs + 300000))) continue;
+      list.push(e);
+    }
   }
   const dir = p.get("order") === "asc" ? 1 : -1;
   const sortKey = (["timestamp", "service_name", "severity", "event_type"].includes(p.get("sort") ?? "") ? p.get("sort") : "timestamp") as keyof LogEvent;
-  list = [...list].sort((a, b) => {
-    const av = (a[sortKey] as string | number | null) ?? "";
-    const bv = (b[sortKey] as string | number | null) ?? "";
-    return (av < bv ? -1 : av > bv ? 1 : 0) * dir || a.timestamp - b.timestamp;
-  });
+  if (sortKey !== "timestamp" || dir !== 1) {
+    list = [...list].sort((a, b) => {
+      const av = (a[sortKey] as string | number | null) ?? "";
+      const bv = (b[sortKey] as string | number | null) ?? "";
+      return (av < bv ? -1 : av > bv ? 1 : 0) * dir || a.timestamp - b.timestamp;
+    });
+  }
   const pg = page(list, url, 50);
   const facets = { services: ctx.store.services, severities: ["debug", "info", "warn", "error", "fatal", "unknown"], components: [...new Set(ctx.input.events.map((e) => e.component).filter(Boolean))].slice(0, 50) };
   const items = pg.items.map((e) => ({
@@ -217,17 +305,24 @@ function replayScore(ctx: PipelineContext, datasetId: string, res: AnalysisResul
   };
 }
 
+function allowedOidcRole(raw: string | undefined): UserRole {
+  const r = (raw ?? "analyst").toLowerCase();
+  if (r === "viewer" || r === "analyst" || r === "sre") return r;
+  return "analyst";
+}
+
 async function handle(req: NextRequest, params: { path: string[] }) {
   const url = new URL(req.url);
-  const [a, b, c] = params.path;
+  const [a = "", b = "", c = ""] = params.path;
   const m = req.method;
   const ip = clientIp(req);
 
-  // Rate limiting
+  // Distributed rate limiting
   const bucket = a === "auth" ? "auth" : a === "datasets" && m === "POST" ? "upload" : a === "advisor" ? "advisor" : "api";
   const maxReq = bucket === "auth" ? 30 : bucket === "upload" ? 20 : bucket === "advisor" ? 60 : undefined;
-  const rl = checkRateLimit(`${ip}|${bucket}`, maxReq);
+  const rl = await checkRateLimit(`${ip}|${bucket}`, maxReq);
   if (!rl.allowed) {
+    incCounter("rateLimitRejected");
     return fail(429, "rate_limit_exceeded", `Rate limit exceeded. Retry in ${rl.retryAfterSec}s.`, {
       "Retry-After": String(rl.retryAfterSec),
       "X-RateLimit-Limit": String(rl.limit),
@@ -245,7 +340,7 @@ async function handle(req: NextRequest, params: { path: string[] }) {
         ok: health.ok,
         service: "logpulse-ai",
         apiVersion: "v1",
-        engine: "logpulse-engine/2.0.0",
+        engine: "logpulse-engine/2.1.0",
         storageMode: health.mode,
         authMode: isDemoAuthEnabled() ? "demo-rbac" : "enforced-rbac",
         oidcEnabled: getOidcConfig().enabled,
@@ -273,41 +368,51 @@ async function handle(req: NextRequest, params: { path: string[] }) {
       const auth = await authenticateRequest(req);
       if (!auth) return json({ authenticated: false, user: null, demoAuthEnabled: isDemoAuthEnabled(), oidcEnabled: oidc.enabled });
       const org = await store.getOrganization(auth.orgId);
-      return json({
-        authenticated: true,
-        user: auth.user,
-        org,
-        role: auth.role,
-        demoAuthEnabled: isDemoAuthEnabled(),
-        oidcEnabled: oidc.enabled,
-      });
+      const csrfToken = csrfTokenForSession(auth.session.id);
+      return json(
+        {
+          authenticated: true,
+          user: auth.user,
+          org,
+          role: auth.role,
+          csrfToken,
+          demoAuthEnabled: isDemoAuthEnabled(),
+          oidcEnabled: oidc.enabled,
+        },
+        200,
+      );
     }
 
     if (b === "login" && m === "POST") {
-      const body = await req.json().catch(() => null);
-      if (!body || typeof body.email !== "string" || typeof body.password !== "string") {
+      enforceCsrf(req, null);
+      const body = await readJsonBody<{ email?: unknown; password?: unknown }>(req, 16 * 1024);
+      if (typeof body.email !== "string" || typeof body.password !== "string" || !body.email.trim() || !body.password) {
         return fail(400, "invalid_body", "email and password are required");
       }
       const user = await authenticateCredentials(body.email, body.password);
       if (!user) {
-        await audit(null, req, "auth.login", "user", body.email, "denied");
+        incCounter("authFailures");
+        await audit(null, req, "auth.login", "user", body.email.trim().toLowerCase(), "denied");
         return fail(401, "invalid_credentials", "Invalid email or password");
       }
+      incCounter("authSuccesses");
       const issued = await issueSession(store, user, req);
       const { passwordHash: _ph, ...safeUser } = user;
       void _ph;
-      await audit({ user: safeUser, session: issued.session, orgId: user.orgId, role: user.role }, req, "auth.login", "session", issued.session.id, "success");
+      await audit({ user: safeUser, session: issued.session, orgId: user.orgId, role: user.role, authMethod: "bearer" }, req, "auth.login", "session", issued.session.id, "success");
       return json(
-        { authenticated: true, user: safeUser, token: issued.rawToken },
+        { authenticated: true, user: safeUser, token: issued.rawToken, csrfToken: issued.csrfToken },
         200,
-        { "Set-Cookie": sessionCookieHeader(issued.cookieValue, req) },
+        {},
+        sessionCookieHeaders(issued.cookieValue, issued.csrfToken, req),
       );
     }
 
     if (b === "demo-login" && m === "POST") {
-      if (!isDemoAuthEnabled()) return fail(403, "demo_auth_disabled", "Demo login is disabled when LOGPULSE_AUTH_MODE=enforced");
-      const body = await req.json().catch(() => null);
-      const roleReq = String(body?.role ?? "admin");
+      enforceCsrf(req, null);
+      if (!isDemoAuthEnabled()) return fail(403, "demo_auth_disabled", "Demo login is disabled in production or when LOGPULSE_AUTH_MODE=enforced");
+      const body = await readJsonBody<{ role?: unknown }>(req, 4096);
+      const roleReq = String(body.role ?? "admin");
       const emailMap: Record<string, string> = {
         admin: "admin@logpulse.local",
         sre: "sre@logpulse.local",
@@ -319,30 +424,34 @@ async function handle(req: NextRequest, params: { path: string[] }) {
       if (!email) return fail(400, "invalid_role", "role must be admin|sre|analyst|viewer|sandbox");
       const user = await store.getUserByEmail(email);
       if (!user) return fail(404, "user_not_found", "Seeded demo user not found");
+      incCounter("authSuccesses");
       const issued = await issueSession(store, user, req);
       const { passwordHash: _ph, ...safeUser } = user;
       void _ph;
-      await audit({ user: safeUser, session: issued.session, orgId: user.orgId, role: user.role }, req, "auth.demo_login", "session", issued.session.id, "success", { role: roleReq });
+      await audit({ user: safeUser, session: issued.session, orgId: user.orgId, role: user.role, authMethod: "bearer" }, req, "auth.demo_login", "session", issued.session.id, "success", { role: roleReq });
       return json(
-        { authenticated: true, user: safeUser, token: issued.rawToken },
+        { authenticated: true, user: safeUser, token: issued.rawToken, csrfToken: issued.csrfToken },
         200,
-        { "Set-Cookie": sessionCookieHeader(issued.cookieValue, req) },
+        {},
+        sessionCookieHeaders(issued.cookieValue, issued.csrfToken, req),
       );
     }
 
     if (b === "logout" && m === "POST") {
       const auth = await authenticateRequest(req);
+      enforceCsrf(req, auth);
       if (auth) {
         await store.deleteSession(auth.session.id);
         await audit(auth, req, "auth.logout", "session", auth.session.id, "success");
       }
-      return json({ ok: true }, 200, { "Set-Cookie": clearSessionCookieHeader() });
+      return json({ ok: true }, 200, {}, clearSessionCookieHeaders(req));
     }
 
     if (b === "oidc" && c === "start" && m === "GET") {
       if (!oidc.enabled) return fail(501, "oidc_not_configured", "OIDC is not configured on this server.");
-      const disc = await fetch(`${oidc.issuer}/.well-known/openid-configuration`).then((r) => r.json()) as { authorization_endpoint?: string };
-      if (!disc.authorization_endpoint) return fail(502, "oidc_discovery_failed", "OIDC discovery missing authorization_endpoint");
+      const disc = await fetchOidcDiscovery(oidc.issuer).catch((e) => {
+        throw new HttpError(502, "oidc_discovery_failed", (e as Error).message);
+      });
       const pkce = createPkcePair();
       const target = new URL(disc.authorization_endpoint);
       target.searchParams.set("response_type", "code");
@@ -353,8 +462,9 @@ async function handle(req: NextRequest, params: { path: string[] }) {
       target.searchParams.set("nonce", pkce.nonce);
       target.searchParams.set("code_challenge", pkce.challenge);
       target.searchParams.set("code_challenge_method", "S256");
-      const txCookie = `${OIDC_COOKIE}=${sealOidcTx({ state: pkce.state, verifier: pkce.verifier, nonce: pkce.nonce })}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600`;
-      return new Response(null, { status: 302, headers: { Location: target.toString(), "Set-Cookie": txCookie } });
+      const secure = isSecureRequest(req) ? "; Secure" : "";
+      const txCookie = `${OIDC_COOKIE}=${sealOidcTx({ state: pkce.state, verifier: pkce.verifier, nonce: pkce.nonce })}; Path=/; HttpOnly; SameSite=Lax; Max-Age=600${secure}`;
+      return new Response(null, { status: 302, headers: makeHeaders({ Location: target.toString() }, [txCookie]) });
     }
 
     if (b === "oidc" && c === "callback" && m === "GET") {
@@ -363,9 +473,14 @@ async function handle(req: NextRequest, params: { path: string[] }) {
       const state = url.searchParams.get("state");
       const rawTx = req.cookies.get(OIDC_COOKIE)?.value;
       const tx = rawTx ? unsealOidcTx(rawTx) : null;
-      if (!code || !state || !tx || tx.state !== state) return fail(400, "invalid_oidc_state", "Invalid or expired OIDC state");
-      const disc = await fetch(`${oidc.issuer}/.well-known/openid-configuration`).then((r) => r.json()) as { token_endpoint?: string; userinfo_endpoint?: string };
-      if (!disc.token_endpoint) return fail(502, "oidc_discovery_failed", "OIDC discovery missing token_endpoint");
+      const secure = isSecureRequest(req) ? "; Secure" : "";
+      const clearOidcCookie = `${OIDC_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${secure}`;
+      if (!code || !state || !tx || tx.state.length !== state.length || !crypto.timingSafeEqual(Buffer.from(tx.state), Buffer.from(state))) {
+        return json({ error: { code: "invalid_oidc_state", message: "Invalid or expired OIDC state" } }, 400, {}, [clearOidcCookie]);
+      }
+      const disc = await fetchOidcDiscovery(oidc.issuer).catch((e) => {
+        throw new HttpError(502, "oidc_discovery_failed", (e as Error).message);
+      });
       const form = new URLSearchParams({
         grant_type: "authorization_code",
         code,
@@ -374,43 +489,86 @@ async function handle(req: NextRequest, params: { path: string[] }) {
         code_verifier: tx.verifier,
       });
       if (oidc.clientSecret) form.set("client_secret", oidc.clientSecret);
-      const tokRes = await fetch(disc.token_endpoint, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: form.toString() });
-      const tok = (await tokRes.json()) as { access_token?: string; id_token?: string };
-      if (!tokRes.ok || !tok.id_token) return fail(401, "oidc_exchange_failed", "OIDC token exchange failed");
-      const payloadPart = tok.id_token.split(".")[1];
-      if (!payloadPart) return fail(401, "invalid_id_token", "Malformed OIDC id_token");
-      const claims = JSON.parse(Buffer.from(payloadPart, "base64url").toString("utf8")) as { sub?: string; email?: string; name?: string; nonce?: string };
-      if (claims.nonce && claims.nonce !== tx.nonce) return fail(401, "invalid_oidc_nonce", "OIDC nonce mismatch");
-      const sub = claims.sub ?? claims.email;
-      const email = claims.email;
-      if (!sub || !email) return fail(401, "missing_oidc_claims", "OIDC token missing sub or email");
-      let user = (await store.getUserByOidcSub(sub)) ?? (await store.getUserByEmail(email));
-      const defOrg = process.env.OIDC_DEFAULT_ORG || "org-default";
-      const defRole = (process.env.OIDC_DEFAULT_ROLE as UserRole) || "analyst";
+      const ac = new AbortController();
+      const timer = setTimeout(() => ac.abort(), 8000);
+      let tokRes: Response;
+      try {
+        tokRes = await fetch(disc.token_endpoint, {
+          method: "POST",
+          signal: ac.signal,
+          headers: { "content-type": "application/x-www-form-urlencoded" },
+          body: form.toString(),
+        });
+      } finally {
+        clearTimeout(timer);
+      }
+      const tok = (await tokRes.json().catch(() => ({}))) as { access_token?: string; id_token?: string };
+      if (!tokRes.ok || !tok.id_token) {
+        return json({ error: { code: "oidc_exchange_failed", message: "OIDC token exchange failed" } }, 401, {}, [clearOidcCookie]);
+      }
+      let claims: { sub: string; email: string; name: string; emailVerified: boolean };
+      try {
+        claims = await verifyOidcIdToken(tok.id_token, disc, oidc.clientId, tx.nonce);
+      } catch (e) {
+        await audit(null, req, "auth.oidc_denied", "oidc", null, "denied", { reason: (e as Error).message });
+        return json({ error: { code: "invalid_id_token", message: (e as Error).message } }, 401, {}, [clearOidcCookie]);
+      }
+
+      const boundSub = `${disc.issuer.replace(/\/$/, "")}|${claims.sub}`;
+      let user = await store.getUserByOidcSub(boundSub);
       if (!user) {
+        // Prevent insecure email-based account linking to an existing unlinked or different-sub user
+        const existingByEmail = await store.getUserByEmail(claims.email);
+        if (existingByEmail) {
+          await audit(null, req, "auth.oidc_conflict", "user", existingByEmail.id, "denied", { reason: "email_exists_without_matching_oidc_sub" });
+          return json(
+            {
+              error: {
+                code: "oidc_account_conflict",
+                message: "An existing account with this email is not linked to this SSO identity. Contact an administrator.",
+              },
+            },
+            409,
+            {},
+            [clearOidcCookie],
+          );
+        }
+        const defOrg = process.env.OIDC_DEFAULT_ORG || "org-default";
+        const org = await store.getOrganization(defOrg);
+        if (!org) {
+          await store.upsertOrganization({ id: defOrg, name: defOrg, slug: defOrg, retentionDays: 30 });
+        }
+        const defRole = allowedOidcRole(process.env.OIDC_DEFAULT_ROLE);
         user = await store.upsertUser({
-          id: `usr_${crypto.randomUUID().slice(0, 12)}`,
+          id: `usr_${crypto.randomUUID().replace(/-/g, "").slice(0, 12)}`,
           orgId: defOrg,
-          email,
-          name: claims.name || email,
+          email: claims.email,
+          name: claims.name,
           role: defRole,
           passwordHash: null,
-          oidcSub: sub,
+          oidcSub: boundSub,
           active: true,
         });
       }
+      if (!user.active) {
+        return json({ error: { code: "account_disabled", message: "User account is disabled" } }, 403, {}, [clearOidcCookie]);
+      }
       const issued = await issueSession(store, user, req);
+      const { passwordHash: _ph, ...safeUser } = user;
+      void _ph;
+      await audit({ user: safeUser, session: issued.session, orgId: user.orgId, role: user.role, authMethod: "cookie" }, req, "auth.oidc_login", "session", issued.session.id, "success");
       return new Response(null, {
         status: 302,
-        headers: {
-          Location: "/",
-          "Set-Cookie": sessionCookieHeader(issued.cookieValue, req),
-        },
+        headers: makeHeaders(
+          { Location: "/" },
+          [...sessionCookieHeaders(issued.cookieValue, issued.csrfToken, req), clearOidcCookie],
+        ),
       });
     }
 
     if (b === "users") {
       const auth = requirePerm(await authenticateRequest(req), "users:manage");
+      enforceCsrf(req, auth);
       if (!c && m === "GET") {
         const list = (await store.listUsers(auth.orgId)).map(({ passwordHash: _ph, ...u }) => {
           void _ph;
@@ -419,12 +577,15 @@ async function handle(req: NextRequest, params: { path: string[] }) {
         return json({ items: list, orgId: auth.orgId });
       }
       if (c && m === "PATCH") {
-        const body = await req.json().catch(() => null);
-        const role = body?.role as UserRole | undefined;
+        const body = await readJsonBody<{ role?: unknown; active?: unknown }>(req, 8192);
+        const role = body.role as UserRole | undefined;
         if (!role || !["admin", "sre", "analyst", "viewer"].includes(role)) {
           return fail(400, "invalid_role", "role must be admin|sre|analyst|viewer");
         }
-        const updated = await store.updateUserRole(c, auth.orgId, role, typeof body?.active === "boolean" ? body.active : undefined);
+        if (c === auth.user.id && (role !== "admin" || body.active === false)) {
+          return fail(400, "self_modification_denied", "Administrators cannot demote or deactivate their own active session.");
+        }
+        const updated = await store.updateUserRole(c, auth.orgId, role, typeof body.active === "boolean" ? body.active : undefined);
         if (!updated) return fail(404, "user_not_found", "User not found in your organization");
         await audit(auth, req, "users.update_role", "user", c, "success", { role, active: updated.active });
         const { passwordHash: _ph, ...safe } = updated;
@@ -434,9 +595,15 @@ async function handle(req: NextRequest, params: { path: string[] }) {
     }
   }
 
-  // All remaining routes require an authenticated session
+  // All remaining routes require an authenticated session and CSRF validation for mutations
   const auth = requireAuth(await authenticateRequest(req));
+  enforceCsrf(req, auth);
   const orgId = auth.orgId;
+
+  if (a === "metrics" && m === "GET") {
+    requirePerm(auth, "metrics:read");
+    return json(getMetricsSnapshot());
+  }
 
   if (a === "audit" && m === "GET") {
     requirePerm(auth, "audit:read");
@@ -485,20 +652,15 @@ async function handle(req: NextRequest, params: { path: string[] }) {
     }
     if (!b && m === "POST") {
       requirePerm(auth, "datasets:upload");
-      const raw = await req.text();
-      if (raw.length > LIMITS.maxBytes * 1.4) return fail(413, "payload_too_large", `Upload exceeds ${LIMITS.maxBytes / 1048576} MB limit`);
-      let body: { name?: string; filename?: string; content?: string; mapping?: Mapping; retentionDays?: number };
-      try {
-        body = JSON.parse(raw);
-      } catch {
-        return fail(400, "invalid_json", "Request body must be JSON {name, filename, content, mapping?}");
-      }
+      const body = await readJsonBody<{ name?: unknown; filename?: unknown; content?: unknown; mapping?: unknown; retentionDays?: unknown }>(req, MAX_UPLOAD_BODY);
       if (typeof body.content !== "string" || typeof body.filename !== "string") return fail(400, "invalid_body", "filename and content (string) are required");
       const filename = body.filename.split(/[\\/]/).pop()!.slice(0, 120);
       if (!/\.(log|txt|csv|tsv|json|jsonl|ndjson|out)$/i.test(filename)) return fail(415, "unsupported_type", "Supported file types: .log .txt .csv .tsv .json .jsonl .ndjson .out");
-      if (body.content.length > LIMITS.maxBytes) return fail(413, "file_too_large", `File exceeds ${LIMITS.maxBytes / 1048576} MB limit`);
-      if (url.searchParams.get("preview") === "1") return json(previewText(body.content, filename));
-      const out = await app.createUpload(orgId, { name: String(body.name ?? filename), filename, content: body.content, mapping: body.mapping, retentionDays: body.retentionDays }, config, auth.user.id);
+      if (Buffer.byteLength(body.content, "utf8") > LIMITS.maxBytes) return fail(413, "file_too_large", `File exceeds ${LIMITS.maxBytes / 1048576} MB limit`);
+      if (url.searchParams.get("preview") === "1") return json(previewText(body.content, filename, config.redaction));
+      const mapping = body.mapping && typeof body.mapping === "object" && !Array.isArray(body.mapping) ? (body.mapping as Mapping) : undefined;
+      const retentionDays = body.retentionDays !== undefined ? Number(body.retentionDays) : undefined;
+      const out = await app.createUpload(orgId, { name: String(body.name ?? filename), filename, content: body.content, mapping, retentionDays }, config, auth.user.id);
       await audit(auth, req, "datasets.upload", "dataset", out.summary.id, "success", { eventCount: out.summary.eventCount, redactions: out.report.redactions });
       return json(out, 201);
     }
@@ -534,6 +696,7 @@ async function handle(req: NextRequest, params: { path: string[] }) {
       } else {
         requirePerm(auth, "read");
       }
+      incCounter("analysisRuns");
       const { res, ctx, datasetId } = await load(url, orgId);
       await app.recordRun(orgId, { runId: res.run.runId, datasetId, configHash: res.run.configHash }, { asOfMs: res.asOfMs, input: res.run.inputSummary, output: res.run.outputSummary, status: res.run.status, agents: res.agents.map((x) => ({ agent: x.agent, status: x.status, durationMs: x.durationMs })) });
       const workflow = await app.getWorkflow(orgId, datasetId);
@@ -554,7 +717,7 @@ async function handle(req: NextRequest, params: { path: string[] }) {
   }
 
   if (["services", "anomalies", "incidents", "predictions", "recommendations", "topology", "evidence", "agents"].includes(a)) {
-    const { res, ctx, datasetId } = await load(url, orgId);
+    const { res, ctx, datasetId, config } = await load(url, orgId);
     const p = url.searchParams;
     if (a === "services") {
       requirePerm(auth, "read");
@@ -578,11 +741,12 @@ async function handle(req: NextRequest, params: { path: string[] }) {
         requirePerm(auth, "recommendations:approve");
         const inc = res.incidents.find((i) => i.id === b);
         if (!inc) return fail(404, "incident_not_found", "Incident not found at this analysis time");
-        const body = await req.json().catch(() => null);
-        const recId = String(body?.recommendationId ?? "");
+        const body = await readJsonBody<{ recommendationId?: unknown; comment?: unknown }>(req, 16 * 1024);
+        const recId = String(body.recommendationId ?? "");
         const rec = res.recommendations.find((r) => r.id === recId && r.incidentId === b);
         if (!rec) return fail(404, "recommendation_not_found", "Recommendation not found");
-        const updatedWf = await app.patchWorkflow(orgId, datasetId, b, { approveRec: { id: recId, status: "simulated", comment: String(body?.comment ?? "Advisory dry-run simulated; production infrastructure untouched.") } }, { id: auth.user.id, email: auth.user.email, role: auth.role });
+        const comment = redact(String(body.comment ?? "Advisory dry-run simulated; production infrastructure untouched."), config.redaction).text;
+        const updatedWf = await app.patchWorkflow(orgId, datasetId, b, { approveRec: { id: recId, status: "simulated", comment } }, { id: auth.user.id, email: auth.user.email, role: auth.role });
         await audit(auth, req, "recommendation.simulate", "recommendation", recId, "success", { incidentId: b, action: rec.action });
         return json({
           simulated: true,
@@ -593,13 +757,20 @@ async function handle(req: NextRequest, params: { path: string[] }) {
       }
       if (b && m === "PATCH") {
         if (!res.incidents.some((i) => i.id === b)) return fail(404, "incident_not_found", "Incident not found at this analysis time");
-        const body = await req.json().catch(() => null);
-        if (!body || typeof body !== "object") return fail(400, "invalid_body", "JSON body required");
-        const needsSre = body.approveRec || (body.status && ["mitigated", "resolved", "dismissed"].includes(body.status)) || body.owner !== undefined;
+        const body = await readJsonBody<Record<string, unknown>>(req, 32 * 1024);
+        const statusStr = typeof body.status === "string" ? body.status : undefined;
+        const needsSre = Boolean(body.approveRec) || (statusStr !== undefined && statusStr !== "investigating") || body.owner !== undefined;
         requirePerm(auth, needsSre ? "incidents:workflow" : "incidents:investigate");
         if (body.approveRec) requirePerm(auth, "recommendations:approve");
-        const workflow = await app.patchWorkflow(orgId, datasetId, b, body, { id: auth.user.id, email: auth.user.email, role: auth.role });
-        await audit(auth, req, "incident.workflow_update", "incident", b, "success", { status: body.status, approveRec: body.approveRec });
+        const safeNote = typeof body.note === "string" ? redact(body.note, config.redaction).text : undefined;
+        const workflow = await app.patchWorkflow(
+          orgId,
+          datasetId,
+          b,
+          { ...(body as Parameters<typeof app.patchWorkflow>[3]), ...(safeNote !== undefined ? { note: safeNote } : {}) },
+          { id: auth.user.id, email: auth.user.email, role: auth.role },
+        );
+        await audit(auth, req, "incident.workflow_update", "incident", b, "success", { status: statusStr, approveRec: body.approveRec });
         return json({ workflow });
       }
       requirePerm(auth, "read");
@@ -641,19 +812,26 @@ async function handle(req: NextRequest, params: { path: string[] }) {
 
   if (a === "advisor" && b === "query" && m === "POST") {
     requirePerm(auth, "advisor:query");
-    const body = await req.json().catch(() => null);
-    if (!body || typeof body.question !== "string" || !body.question.trim()) return fail(400, "invalid_body", "question (string) is required");
+    const body = await readJsonBody<{ question?: unknown; incidentId?: unknown; service?: unknown; history?: unknown; allowLlm?: unknown }>(req, 32 * 1024);
+    if (typeof body.question !== "string" || !body.question.trim()) return fail(400, "invalid_body", "question (string) is required");
     const { res, config } = await load(url, orgId);
     const evaluation = await app.getEvaluation(orgId, config);
+    const history = Array.isArray(body.history)
+      ? body.history
+          .slice(-6)
+          .filter((h): h is { role: string; text: string } => Boolean(h && typeof h === "object" && typeof (h as { text?: unknown }).text === "string"))
+          .map((h) => ({ role: String(h.role ?? "user").slice(0, 16), text: String(h.text).slice(0, 500) }))
+      : undefined;
     const ans = await answerQuestionAsync(body.question, res, {
-      incidentId: body.incidentId,
-      service: body.service,
+      incidentId: typeof body.incidentId === "string" ? body.incidentId : undefined,
+      service: typeof body.service === "string" ? body.service : undefined,
       evaluation,
-      history: Array.isArray(body.history) ? body.history.slice(-6) : undefined,
+      history,
       allowLlm: body.allowLlm !== false,
+      redaction: config.redaction,
     });
     const llmCfg = getLlmConfig();
-    await audit(auth, req, "advisor.query", "advisor", body.incidentId ?? null, "success", { intent: ans.intent, mode: ans.mode, injectionFlagged: !!ans.promptInjectionFlagged });
+    await audit(auth, req, "advisor.query", "advisor", typeof body.incidentId === "string" ? body.incidentId : null, "success", { intent: ans.intent, mode: ans.mode, injectionFlagged: !!ans.promptInjectionFlagged });
     return json({
       ...ans,
       llm: {
@@ -690,7 +868,7 @@ async function handle(req: NextRequest, params: { path: string[] }) {
     }
     if (!b && m === "PATCH") {
       requirePerm(auth, "settings:write");
-      const body = await req.json().catch(() => null);
+      const body = await readJsonBody<Record<string, unknown>>(req, 64 * 1024);
       const r = await app.saveConfig(orgId, body, { id: auth.user.id, email: auth.user.email });
       if (r.errors.length) return json({ error: { code: "validation_failed", message: "Invalid configuration", details: r.errors } }, 422);
       await audit(auth, req, "settings.update", "settings", orgId, "success", { version: r.config.version });
@@ -712,9 +890,14 @@ async function handle(req: NextRequest, params: { path: string[] }) {
     }
     if (m === "POST") {
       requirePerm(auth, "feedback:write");
-      const body = await req.json().catch(() => null);
-      if (!body) return fail(400, "invalid_body", "JSON body required");
-      await app.addFeedback(orgId, { datasetId: String(body.datasetId ?? ""), targetType: String(body.targetType ?? ""), targetId: String(body.targetId ?? ""), label: String(body.label ?? ""), comment: body.comment }, auth.user.id);
+      const body = await readJsonBody<{ datasetId?: unknown; targetType?: unknown; targetId?: unknown; label?: unknown; comment?: unknown }>(req, 16 * 1024);
+      const dsId = String(body.datasetId ?? "");
+      if (!/^[\w.-]{1,80}$/.test(dsId)) return fail(400, "invalid_dataset", "Invalid datasetId");
+      const cfg = await app.getConfig(orgId);
+      const ctx = await app.getContext(orgId, dsId, cfg);
+      if (!ctx) return fail(404, "dataset_not_found", "Dataset not found in your organization");
+      const safeComment = typeof body.comment === "string" ? redact(body.comment, cfg.redaction).text : undefined;
+      await app.addFeedback(orgId, { datasetId: dsId, targetType: String(body.targetType ?? ""), targetId: String(body.targetId ?? ""), label: String(body.label ?? ""), comment: safeComment }, auth.user.id);
       await audit(auth, req, "feedback.submit", String(body.targetType ?? ""), String(body.targetId ?? ""), "success", { label: body.label });
       return json({ ok: true, note: "Stored for evaluation & threshold-advisory insights; thresholds are not mutated automatically." }, 201);
     }
@@ -731,31 +914,86 @@ async function handle(req: NextRequest, params: { path: string[] }) {
   if (a === "export" && m === "GET") {
     requirePerm(auth, "read");
     const type = url.searchParams.get("type") ?? "";
-    const hdr = (name: string, ct: string) => ({ "Content-Type": `${ct}; charset=utf-8`, "Content-Disposition": `attachment; filename="${name}"` });
+    const config = await app.getConfig(orgId);
+    const hdr = (name: string, ct: string) =>
+      makeHeaders({ "Content-Type": `${ct}; charset=utf-8`, "Content-Disposition": `attachment; filename="${name.replace(/[^a-zA-Z0-9._-]/g, "_")}"` });
     await audit(auth, req, "export.download", "export", type, "success", { format: url.searchParams.get("format") ?? "default" });
     if (type === "evaluation") {
-      const r = await app.getEvaluation(orgId, await app.getConfig(orgId));
+      const r = await app.getEvaluation(orgId, config);
       if (!r) return fail(404, "not_evaluated", "No evaluation results yet");
-      if (url.searchParams.get("format") === "json") return new Response(JSON.stringify(r, null, 2), { headers: hdr("evaluation.json", "application/json") });
-      return new Response(toCsv(r.scenarios.map((s) => ({ scenario: s.scenarioId, has_incident: s.hasIncident, warning_lead_min: s.logpulse.leadMin, anomaly_lead_min: s.detectionLeadMin, static_lead_min: s.staticBaseline.leadMin, root_top1: s.rootTop1AtOnset, root_top3: s.rootTop3AtOnset, lp_fp_steps: s.logpulse.falseAlertSteps, static_fp_steps: s.staticBaseline.falseAlertSteps }))), { headers: hdr("evaluation.csv", "text/csv") });
+      if (url.searchParams.get("format") === "json") {
+        return new Response(JSON.stringify(sanitizeJsonExport(r, config.redaction), null, 2), { headers: hdr("evaluation.json", "application/json") });
+      }
+      return new Response(
+        toCsv(
+          r.scenarios.map((s) => ({
+            scenario: s.scenarioId,
+            has_incident: s.hasIncident,
+            warning_lead_min: s.logpulse.leadMin,
+            anomaly_lead_min: s.detectionLeadMin,
+            static_lead_min: s.staticBaseline.leadMin,
+            root_top1: s.rootTop1AtOnset,
+            root_top3: s.rootTop3AtOnset,
+            lp_fp_steps: s.logpulse.falseAlertSteps,
+            static_fp_steps: s.staticBaseline.falseAlertSteps,
+          })),
+          config.redaction,
+        ),
+        { headers: hdr("evaluation.csv", "text/csv") },
+      );
     }
     const { res, ctx, datasetId } = await load(url, orgId);
-    if (type === "anomalies") return new Response(anomaliesCsv(res), { headers: hdr("anomalies.csv", "text/csv") });
-    if (type === "predictions") return url.searchParams.get("format") === "json" ? new Response(JSON.stringify(res.predictions, null, 2), { headers: hdr("predictions.json", "application/json") }) : new Response(predictionsCsv(res), { headers: hdr("predictions.csv", "text/csv") });
-    if (type === "recommendations") return new Response(JSON.stringify(res.recommendations, null, 2), { headers: hdr("recommendations.json", "application/json") });
+    if (type === "anomalies") return new Response(anomaliesCsv(res, config.redaction), { headers: hdr("anomalies.csv", "text/csv") });
+    if (type === "predictions") {
+      return url.searchParams.get("format") === "json"
+        ? new Response(JSON.stringify(sanitizeJsonExport(res.predictions, config.redaction), null, 2), { headers: hdr("predictions.json", "application/json") })
+        : new Response(predictionsCsv(res, config.redaction), { headers: hdr("predictions.csv", "text/csv") });
+    }
+    if (type === "recommendations") {
+      return new Response(JSON.stringify(sanitizeJsonExport(res.recommendations, config.redaction), null, 2), { headers: hdr("recommendations.json", "application/json") });
+    }
     if (type === "incident") {
       const inc = res.incidents.find((i) => i.id === url.searchParams.get("id"));
       if (!inc) return fail(404, "incident_not_found", "Incident not found");
       const wf = (await app.getWorkflow(orgId, datasetId))[inc.id];
       if (url.searchParams.get("format") === "json") {
-        return new Response(JSON.stringify({ incident: inc, workflow: wf ?? null, recommendations: res.recommendations.filter((r) => r.incidentId === inc.id) }, null, 2), { headers: hdr(`${inc.id}.json`, "application/json") });
+        return new Response(
+          JSON.stringify(sanitizeJsonExport({ incident: inc, workflow: wf ?? null, recommendations: res.recommendations.filter((r) => r.incidentId === inc.id) }, config.redaction), null, 2),
+          { headers: hdr(`${inc.id}.json`, "application/json") },
+        );
       }
-      return new Response(incidentMarkdown(res, inc, wf), { headers: hdr(`${inc.id}.md`, "text/markdown") });
+      return new Response(incidentMarkdown(res, inc, wf, config.redaction), { headers: hdr(`${inc.id}.md`, "text/markdown") });
     }
     if (type === "logs") {
       const evs = ctx.input.events.filter((e) => e.timestamp <= res.asOfMs).slice(0, 50000);
-      if (url.searchParams.get("format") === "json") return new Response(JSON.stringify(evs), { headers: hdr("normalized-logs.json", "application/json") });
-      return new Response(toCsv(evs.map((e) => ({ event_id: e.event_id, timestamp: new Date(e.timestamp).toISOString(), service_name: e.service_name, severity: e.severity, event_type: e.event_type, message: e.message, template_id: e.template_id, trace_id: e.trace_id, span_id: e.span_id, host: e.host, duration_ms: e.duration_ms, status_code: e.status_code, error_code: e.error_code, cpu_usage: e.cpu_usage, memory_usage: e.memory_usage, error_rate: e.error_rate, response_time: e.response_time }))), { headers: hdr("normalized-logs.csv", "text/csv") });
+      if (url.searchParams.get("format") === "json") {
+        return new Response(JSON.stringify(sanitizeJsonExport(evs, config.redaction)), { headers: hdr("normalized-logs.json", "application/json") });
+      }
+      return new Response(
+        toCsv(
+          evs.map((e) => ({
+            event_id: e.event_id,
+            timestamp: new Date(e.timestamp).toISOString(),
+            service_name: e.service_name,
+            severity: e.severity,
+            event_type: e.event_type,
+            message: e.message,
+            template_id: e.template_id,
+            trace_id: e.trace_id,
+            span_id: e.span_id,
+            host: e.host,
+            duration_ms: e.duration_ms,
+            status_code: e.status_code,
+            error_code: e.error_code,
+            cpu_usage: e.cpu_usage,
+            memory_usage: e.memory_usage,
+            error_rate: e.error_rate,
+            response_time: e.response_time,
+          })),
+          config.redaction,
+        ),
+        { headers: hdr("normalized-logs.csv", "text/csv") },
+      );
     }
     return fail(400, "unknown_export", "type must be incident|anomalies|predictions|recommendations|evaluation|logs");
   }
@@ -764,12 +1002,30 @@ async function handle(req: NextRequest, params: { path: string[] }) {
 }
 
 export async function route(req: NextRequest, ctx: { params: Promise<{ path: string[] }> }) {
+  const t0 = performance.now();
+  const requestId = req.headers.get("x-request-id")?.slice(0, 64) || crypto.randomUUID().slice(0, 12);
+  const resolved = await ctx.params;
+  const routeGroup = resolved.path.slice(0, 2).join("/") || "root";
+  let response: Response;
   try {
-    return await handle(req, await ctx.params);
+    response = await handle(req, resolved);
   } catch (e) {
-    if (e instanceof HttpError) return fail(e.status, e.code, e.message);
-    if (e instanceof IngestError) return fail(e.status, "ingest_error", e.message);
-    console.error("[api/v1]", e);
-    return fail(500, "internal_error", "Internal error");
+    if (e instanceof HttpError) {
+      response = fail(e.status, e.code, e.message);
+    } else if (e instanceof IngestError) {
+      response = fail(e.status, "ingest_error", e.message);
+    } else {
+      incCounter("unhandledErrors");
+      logger.error("Unhandled API error", { requestId, method: req.method, routeGroup, err: e });
+      response = fail(500, "internal_error", "Internal error");
+    }
   }
+  const durationMs = Math.round((performance.now() - t0) * 10) / 10;
+  recordHttpMetric(routeGroup, req.method, response.status, durationMs);
+  if (response.status >= 500) {
+    logger.warn("API 5xx response", { requestId, method: req.method, routeGroup, status: response.status, durationMs });
+  }
+  const headers = new Headers(response.headers);
+  headers.set("X-Request-Id", requestId);
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }

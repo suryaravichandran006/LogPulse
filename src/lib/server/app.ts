@@ -7,7 +7,9 @@ import { buildDemoInput, demoScenarioId, demoSummaries } from "@/lib/engine/demo
 import { ingestText, IngestError, type Mapping } from "@/lib/engine/ingest";
 import { buildContext, type DatasetInput, type PipelineContext } from "@/lib/engine/orchestrator";
 import { aggregateEvaluation, evaluateScenario, type EvaluationResult } from "@/lib/engine/evaluate";
+import { redactUnknown } from "@/lib/engine/redact";
 import { SCENARIOS } from "@/lib/engine/scenarios";
+import { incCounter } from "@/lib/server/metrics";
 
 export type { WorkflowRow, RecommendationApproval };
 
@@ -34,7 +36,7 @@ export async function saveConfig(
   if (errors.length) return { config: cur, errors };
   config.version = `cfg-${Date.now().toString(36)}`;
   const store = await getStore();
-  await store.saveSettings(orgId, config, actor, { patch: patch as object, from: cur.version, to: config.version });
+  await store.saveSettings(orgId, config, actor, redactUnknown({ patch: patch as object, from: cur.version, to: config.version }, config.redaction));
   return { config, errors: [] };
 }
 
@@ -109,8 +111,10 @@ export async function getContext(orgId: string, datasetId: string, config: Analy
     // LRU touch
     ctxCache.delete(key);
     ctxCache.set(key, hit);
+    incCounter("analysisCacheHits");
     return hit;
   }
+  incCounter("analysisCacheMisses");
   let input: DatasetInput | null = null;
   if (sc) input = buildDemoInput(sc, config);
   else input = await loadUpload(orgId, datasetId);
@@ -142,9 +146,16 @@ export async function createUpload(
     defaultYear: new Date().getUTCFullYear(),
   });
   if (!res.events.length) {
+    incCounter("ingestRejected", res.report.rejectedRecords);
     throw new IngestError(`No valid records could be parsed (${res.report.rejectedRecords} rejected). ${res.report.rejectedSample[0]?.reason ?? ""}`.trim(), 422);
   }
-  const retentionDays = opts.retentionDays ?? config.retentionDays;
+  incCounter("ingestEvents", res.events.length);
+  incCounter("ingestRejected", res.report.rejectedRecords);
+  const rawRetention = opts.retentionDays ?? config.retentionDays;
+  if (!Number.isFinite(Number(rawRetention)) || Number(rawRetention) < 1 || Number(rawRetention) > 365) {
+    throw new IngestError("retentionDays must be an integer between 1 and 365", 400);
+  }
+  const retentionDays = Math.round(Number(rawRetention));
   const expiresAt = new Date(Date.now() + retentionDays * 86400_000).toISOString();
   const summary: DatasetSummary = {
     id,
@@ -338,6 +349,7 @@ export async function listRuns(orgId: string, datasetId?: string) {
 }
 
 export async function runEvaluation(orgId: string, config: AnalysisConfig, signal?: AbortSignal, onProgress?: (pct: number, msg: string) => void): Promise<EvaluationResult> {
+  incCounter("evaluationRuns");
   const list = [];
   const contexts: { ctx: PipelineContext; truth: NonNullable<DatasetInput["truth"]> }[] = [];
   for (let i = 0; i < SCENARIOS.length; i++) {
@@ -348,13 +360,19 @@ export async function runEvaluation(orgId: string, config: AnalysisConfig, signa
     if (!ctx?.input.truth) continue;
     contexts.push({ ctx, truth: ctx.input.truth });
     list.push(evaluateScenario(ctx, ctx.input.truth, s.name, config));
+    if (onProgress) await new Promise((r) => setImmediate(r));
   }
   onProgress?.(90, "Running LogHub (HDFS/BGL/OpenStack) & calibration evaluation");
   if (signal?.aborted) throw new Error("Evaluation cancelled");
   const result = aggregateEvaluation(list, config, contexts);
   result.configHash = configHash(config);
   const cacheKey = `${orgId}|${result.configHash}`;
+  evalCache.delete(cacheKey);
   evalCache.set(cacheKey, result);
+  if (evalCache.size > 16) {
+    const oldest = evalCache.keys().next().value;
+    if (oldest) evalCache.delete(oldest);
+  }
   const store = await getStore();
   await store.saveEvaluation(orgId, result.configHash, result);
   onProgress?.(100, "Completed");
@@ -417,12 +435,12 @@ export async function startEvaluationJob(orgId: string, config: AnalysisConfig, 
 }
 
 export async function cancelJob(orgId: string, jobId: string): Promise<JobRecord | null> {
-  const ac = jobAborts.get(jobId);
-  if (ac) ac.abort();
   const store = await getStore();
   const cur = await store.getJob(orgId, jobId);
   if (!cur) return null;
   if (cur.status === "completed" || cur.status === "failed" || cur.status === "cancelled") return cur;
+  const ac = jobAborts.get(jobId);
+  if (ac) ac.abort();
   return store.updateJob(orgId, jobId, { status: "cancelled", message: "Cancelled by operator" });
 }
 

@@ -29,7 +29,7 @@ export interface MetricDef {
 }
 
 export const METRIC_LABEL: Record<string, string> = {
-  error_rate: "error rate", error_log_ratio: "error-log ratio", response_time: "response time", memory_usage: "memory usage",
+  error_rate: "error rate", error_log_ratio: "error-log ratio", response_time: "response time", p95_duration: "p95 duration", memory_usage: "memory usage",
   disk_usage: "disk usage", connection_pool_usage: "connection pool usage", cpu_usage: "CPU usage", queue_depth: "queue depth",
   gc_pause_ms: "GC pause", request_rate: "request rate", timeout_count: "timeout count", retry_count: "retry count",
   restart_count: "restart count", novel_templates: "novel error templates",
@@ -38,7 +38,7 @@ export const METRIC_LABEL: Record<string, string> = {
 export function fmtMetric(key: string, v: number): string {
   if (key === "error_rate" || key === "error_log_ratio") return `${(v * 100).toFixed(1)}%`;
   if (key === "memory_usage" || key === "disk_usage" || key === "connection_pool_usage" || key === "cpu_usage") return `${v.toFixed(1)}%`;
-  if (key === "response_time" || key === "gc_pause_ms") return `${v.toFixed(v < 10 ? 1 : 0)} ms`;
+  if (key === "response_time" || key === "p95_duration" || key === "gc_pause_ms") return `${v.toFixed(v < 10 ? 1 : 0)} ms`;
   if (key === "request_rate") return `${v.toFixed(0)} req/s`;
   if (key === "queue_depth") return `${v.toFixed(0)} msgs`;
   return v.toFixed(v < 10 ? 1 : 0);
@@ -53,6 +53,7 @@ export function metricDefs(config: AnalysisConfig, service: string): MetricDef[]
     { key: "error_rate", label: "error rate", category: "error_burst", dir: "up", minAbs: a(0.02), scaleFloor: () => 0.004, warn: 0.05, crit: 0.15 },
     { key: "error_log_ratio", label: "error-log ratio", category: "error_burst", dir: "up", minAbs: a(0.1), scaleFloor: () => 0.03, warn: 0.3, crit: 0.6, derived: true },
     { key: "response_time", label: "response time", category: "latency_degradation", dir: "up", minAbs: a(Math.max(1, 0.1 * slo)), minRel: a(0.5), scaleFloor: (m) => Math.max(0.05 * m, 0.01 * slo), warn: slo, crit: 2 * slo },
+    { key: "p95_duration", label: "p95 duration", category: "latency_degradation", dir: "up", minAbs: a(Math.max(50, 0.25 * slo)), minRel: a(0.45), scaleFloor: (m) => Math.max(0.05 * m, 0.02 * slo) },
     { key: "memory_usage", label: "memory usage", category: "memory_growth", dir: "up", minAbs: a(8), scaleFloor: () => 1, warn: 85, crit: 93 },
     { key: "gc_pause_ms", label: "GC pause", category: "memory_growth", dir: "up", minAbs: a(60), scaleFloor: () => 5, warn: 200, crit: 400 },
     { key: "disk_usage", label: "disk usage", category: "resource_saturation", dir: "up", minAbs: a(6), scaleFloor: () => 0.5, warn: 85, crit: 93 },
@@ -196,7 +197,8 @@ export interface AnomalyOutput {
   benign: BenignNote[];
 }
 
-export function anomaliesAsOf(store: FeatureStore, det: Detection, config: AnalysisConfig, asOf: number): AnomalyOutput {
+export function anomaliesAsOf(store: FeatureStore, det: Detection, config: AnalysisConfig, asOf: number, opts?: { skipEvidence?: boolean }): AnomalyOutput {
+  const skipEvidence = opts?.skipEvidence ?? false;
   const availW = availableWindows(store, asOf);
   const evidence: Record<string, Evidence> = {};
   const anomalies: Anomaly[] = [];
@@ -276,25 +278,29 @@ export function anomaliesAsOf(store: FeatureStore, det: Detection, config: Analy
       };
       // evidence
       const feats = store.perService.get(first.service)!;
-      const series: { t: number; v: number }[] = [];
-      for (let w = Math.max(0, first.w - 10); w < availW; w++) {
-        const v = windowValue(feats[w], first.key, config);
-        if (v != null) series.push({ t: feats[w].startMs, v: round(v, 4) });
-      }
       const mEvId = `ev-${id}-metric`;
-      evidence[mEvId] = {
-        id: mEvId, kind: "metric_window", title: `${unit} window series · ${first.service}`, service: first.service, metric: first.key, anomalyId: id,
-        summary: anom.explanation, eventIds: [feats[peak.w].metrics[first.key as keyof typeof feats[0]["metrics"]]?.lastEventId].filter(Boolean) as string[], series,
-        window: { start: first.startMs, end: last.endMs },
-      };
+      if (!skipEvidence) {
+        const series: { t: number; v: number }[] = [];
+        for (let w = Math.max(0, first.w - 10); w < availW; w++) {
+          const v = windowValue(feats[w], first.key, config);
+          if (v != null) series.push({ t: feats[w].startMs, v: round(v, 4) });
+        }
+        evidence[mEvId] = {
+          id: mEvId, kind: "metric_window", title: `${unit} window series · ${first.service}`, service: first.service, metric: first.key, anomalyId: id,
+          summary: anom.explanation, eventIds: [feats[peak.w].metrics[first.key as keyof typeof feats[0]["metrics"]]?.lastEventId].filter(Boolean) as string[], series,
+          window: { start: first.startMs, end: last.endMs },
+        };
+      }
       anom.evidenceIds.push(mEvId);
       const evs = eventsInRange(store, first.service, first.startMs, Math.min(last.endMs, asOf)).filter(
         (e) => e.event_type !== "metric" && (e.severity === "error" || e.severity === "fatal" || e.severity === "warn" || ["restart", "timeout", "retry", "deployment"].includes(e.event_type)),
       );
-      const sel = [...evs.slice(0, 5), ...evs.slice(-3)].filter((e, i, a) => a.findIndex((x) => x.event_id === e.event_id) === i);
-      if (sel.length) {
+      if (evs.length) {
         const lId = `ev-${id}-logs`;
-        evidence[lId] = { id: lId, kind: "log_events", title: `Supporting log events · ${first.service}`, service: first.service, anomalyId: id, summary: `${evs.length} warning/error-class events during the anomaly window; ${sel.length} sampled.`, eventIds: sel.map((e) => e.event_id), window: { start: first.startMs, end: last.endMs } };
+        if (!skipEvidence) {
+          const sel = [...evs.slice(0, 5), ...evs.slice(-3)].filter((e, i, a) => a.findIndex((x) => x.event_id === e.event_id) === i);
+          evidence[lId] = { id: lId, kind: "log_events", title: `Supporting log events · ${first.service}`, service: first.service, anomalyId: id, summary: `${evs.length} warning/error-class events during the anomaly window; ${sel.length} sampled.`, eventIds: sel.map((e) => e.event_id), window: { start: first.startMs, end: last.endMs } };
+        }
         anom.evidenceIds.push(lId);
       }
       anomalies.push(anom);
@@ -337,9 +343,11 @@ export function anomaliesAsOf(store: FeatureStore, det: Detection, config: Analy
     const id = `anom-${svc}-novel_templates-${Math.round((startMs - store.start) / 60000)}`;
     const lastMs = Math.max(...list.map((x) => x.last));
     const ids = list.flatMap((x) => x.ids).slice(0, 8);
-    const tpls = list.map((x) => store.templates.get(x.tpl)?.template ?? x.tpl);
     const lId = `ev-${id}-logs`;
-    evidence[lId] = { id: lId, kind: "template", title: `Novel error templates · ${svc}`, service: svc, anomalyId: id, summary: `${list.length} error template(s) absent from the baseline period: ${tpls.slice(0, 3).map((t) => `“${t.slice(0, 90)}”`).join("; ")}`, eventIds: ids, window: { start: startMs, end: lastMs } };
+    if (!skipEvidence) {
+      const tpls = list.map((x) => store.templates.get(x.tpl)?.template ?? x.tpl);
+      evidence[lId] = { id: lId, kind: "template", title: `Novel error templates · ${svc}`, service: svc, anomalyId: id, summary: `${list.length} error template(s) absent from the baseline period: ${tpls.slice(0, 3).map((t) => `“${t.slice(0, 90)}”`).join("; ")}`, eventIds: ids, window: { start: startMs, end: lastMs } };
+    }
     anomalies.push({
       id, service: svc, category: "novel_error_pattern", metric: "novel_templates", startMs, endMs: Math.max(lastMs, startMs + store.windowMs), confirmedAtMs,
       observed: list.length, expected: 0, deviation: total, severity: total >= 15 ? "high" : "medium",
@@ -383,11 +391,13 @@ export function anomaliesAsOf(store: FeatureStore, det: Detection, config: Analy
         const confirmedAtMs = ep[config.persistenceWindows - 1].endMs;
         const sev: AnomalySeverity = peak.ifScore >= det.ml.threshold + 0.12 ? "high" : peak.ifScore >= det.ml.threshold + 0.05 ? "medium" : "low";
         const mEvId = `ev-${id}-metric`;
-        evidence[mEvId] = {
-          id: mEvId, kind: "metric_window", title: `Isolation Forest multivariate score · ${svc}`, service: svc, metric: "multivariate_if", anomalyId: id,
-          summary: `Multivariate Isolation Forest score ${peak.ifScore.toFixed(3)} (threshold ${det.ml.threshold}). Top drivers: ${peak.attrs.map((a) => `${a.feature}=${a.contribution}`).join(", ") || "combined dimensions"}.`,
-          eventIds: [], series: ep.map((x) => ({ t: x.startMs, v: x.ifScore })), window: { start: first.startMs, end: last.endMs },
-        };
+        if (!skipEvidence) {
+          evidence[mEvId] = {
+            id: mEvId, kind: "metric_window", title: `Isolation Forest multivariate score · ${svc}`, service: svc, metric: "multivariate_if", anomalyId: id,
+            summary: `Multivariate Isolation Forest score ${peak.ifScore.toFixed(3)} (threshold ${det.ml.threshold}). Top drivers: ${peak.attrs.map((a) => `${a.feature}=${a.contribution}`).join(", ") || "combined dimensions"}.`,
+            eventIds: [], series: ep.map((x) => ({ t: x.startMs, v: x.ifScore })), window: { start: first.startMs, end: last.endMs },
+          };
+        }
         anomalies.push({
           id, service: svc, category: cat, metric: "multivariate_if", startMs: first.startMs, endMs: last.endMs, confirmedAtMs,
           observed: peak.ifScore, expected: det.ml.threshold, deviation: round((peak.ifScore - det.ml.threshold) / 0.05, 2), severity: sev,
@@ -437,4 +447,286 @@ export function anomaliesAsOf(store: FeatureStore, det: Detection, config: Analy
   void benignIds;
   anomalies.sort((a, b) => a.startMs - b.startMs || a.id.localeCompare(b.id));
   return { anomalies, evidence, benign };
+}
+
+/**
+ * Single-pass O(W) causal anomaly snapshot builder for ML feature extraction.
+ * Produces for every window w in [fromW, toW) the exact set of non-info anomalies
+ * confirmed by w.endMs whose interval reaches w.startMs (zero future leakage).
+ */
+export function causalAnomaliesByWindow(
+  store: FeatureStore,
+  det: Detection,
+  config: AnalysisConfig,
+  fromW: number,
+  toW: number,
+): Map<number, Anomaly[]> {
+  const byWin = new Map<number, Anomaly[]>();
+  const pushWin = (w: number, anom: Anomaly) => {
+    if (w < fromW || w >= toW) return;
+    let list = byWin.get(w);
+    if (!list) {
+      list = [];
+      byWin.set(w, list);
+    }
+    list.push(anom);
+  };
+
+  const covered = new Set<string>();
+  const defCache = new Map<string, MetricDef[]>();
+  const getDef = (service: string, key: string, dir: string) => {
+    let defs = defCache.get(service);
+    if (!defs) {
+      defs = metricDefs(config, service);
+      defCache.set(service, defs);
+    }
+    return defs.find((d) => d.key === key && d.dir === dir);
+  };
+
+  // 1. Univariate metric/log-ratio episodes grouped once in O(|flags| log |flags|)
+  const groups = new Map<string, Flag[]>();
+  for (const f of det.flags) {
+    if (f.w >= toW || f.category === "traffic_surge") continue;
+    const k = `${f.service}|${f.key}|${f.dir}`;
+    const l = groups.get(k);
+    if (l) l.push(f);
+    else groups.set(k, [f]);
+  }
+
+  for (const [, fl] of groups) {
+    fl.sort((a, b) => a.w - b.w);
+    const episodes: Flag[][] = [];
+    for (const f of fl) {
+      const cur = episodes[episodes.length - 1];
+      if (cur && f.w - cur[cur.length - 1].w <= 2) cur.push(f);
+      else episodes.push([f]);
+    }
+    for (const ep of episodes) {
+      const first = ep[0];
+      const def = getDef(first.service, first.key, first.dir);
+      const startMin = Math.round((first.startMs - store.start) / 60000);
+      const id = `anom-${first.service}-${first.key}${first.dir === "down" ? "-down" : ""}-${startMin}`;
+      let firstCrit = -1;
+      let peak = ep[0];
+      for (let i = 0; i < ep.length; i++) {
+        const cur = ep[i];
+        if (cur.crit && firstCrit < 0) firstCrit = i;
+        if (Math.abs(cur.z) > Math.abs(peak.z)) peak = cur;
+        const confirmIdx = firstCrit >= 0 ? Math.min(config.persistenceWindows - 1, firstCrit) : config.persistenceWindows - 1;
+        if (i < confirmIdx) continue;
+        const confirmedAtMs = ep[confirmIdx].endMs;
+        const anom: Anomaly = {
+          id,
+          service: first.service,
+          category: first.category,
+          metric: first.key,
+          startMs: first.startMs,
+          endMs: cur.endMs,
+          confirmedAtMs,
+          observed: round(peak.value, 4),
+          expected: round(peak.expected, 4),
+          deviation: round(peak.z, 2),
+          severity: severityOf(def, peak.value, peak.z),
+          method: "",
+          evidenceIds: [],
+          ongoing: true,
+          windows: i + 1,
+          explanation: "",
+          limitations: [],
+        };
+        pushWin(cur.w, anom);
+        covered.add(`${first.service}|${cur.w}`);
+        if (i === ep.length - 1 || ep[i + 1].w > cur.w + 1) {
+          pushWin(cur.w + 1, anom);
+        }
+      }
+    }
+  }
+
+  // 2. Novel error templates confirmed progressively across windows
+  const novelPerSvcWin = new Map<string, { startW: number; confirmedAtMs: number; count: number; total: number }>();
+  for (const [, evs] of store.errTemplateEvents) {
+    if (!evs.length || evs[0].timestamp < store.baselineEndMs) continue;
+    const perWin = new Map<number, number>();
+    let cum = 0;
+    let maxWin = 0;
+    let confirmedW = -1;
+    let confirmedAtMs = 0;
+    const winList: number[] = [];
+    const svcCountByWin: { w: number; svcCounts: Map<string, number>; cumTotal: number }[] = [];
+    const runningSvc = new Map<string, number>();
+
+    let idx = 0;
+    while (idx < evs.length) {
+      const w = Math.floor((evs[idx].timestamp - store.start) / store.windowMs);
+      if (w >= toW) break;
+      let winC = 0;
+      while (idx < evs.length) {
+        const ew = Math.floor((evs[idx].timestamp - store.start) / store.windowMs);
+        if (ew !== w) break;
+        cum++;
+        winC++;
+        runningSvc.set(evs[idx].service_name, (runningSvc.get(evs[idx].service_name) ?? 0) + 1);
+        idx++;
+      }
+      perWin.set(w, winC);
+      maxWin = Math.max(maxWin, winC);
+      if (confirmedW < 0 && cum >= 3 && maxWin >= 2) {
+        confirmedW = w;
+        confirmedAtMs = store.start + (w + 1) * store.windowMs;
+      }
+      winList.push(w);
+      svcCountByWin.push({ w, svcCounts: new Map(runningSvc), cumTotal: cum });
+    }
+    if (confirmedW < 0) continue;
+    const firstW = winList[0];
+    for (let j = 0; j < svcCountByWin.length; j++) {
+      const snap = svcCountByWin[j];
+      if (snap.w < confirmedW) continue;
+      let topSvc = "";
+      let topN = -1;
+      for (const [svc, n] of snap.svcCounts) {
+        if (n > topN) {
+          topN = n;
+          topSvc = svc;
+        }
+      }
+      if (!topSvc) continue;
+      const addSnap = (targetW: number) => {
+        if (targetW < fromW || targetW >= toW) return;
+        const key = `${topSvc}|${targetW}`;
+        const prev = novelPerSvcWin.get(key);
+        if (prev) {
+          prev.count += 1;
+          prev.total += snap.cumTotal;
+          prev.confirmedAtMs = Math.min(prev.confirmedAtMs, confirmedAtMs);
+          prev.startW = Math.min(prev.startW, firstW);
+        } else {
+          novelPerSvcWin.set(key, { startW: firstW, confirmedAtMs, count: 1, total: snap.cumTotal });
+        }
+      };
+      addSnap(snap.w);
+      if (snap.w === firstW && (j + 1 >= svcCountByWin.length || svcCountByWin[j + 1].w > snap.w + 1)) {
+        addSnap(snap.w + 1);
+      }
+    }
+  }
+  for (const [key, info] of novelPerSvcWin) {
+    const sep = key.indexOf("|");
+    const svc = key.slice(0, sep);
+    const w = Number(key.slice(sep + 1));
+    const startMs = store.start + info.startW * store.windowMs;
+    const endMs = store.start + (w + 1) * store.windowMs;
+    pushWin(w, {
+      id: `anom-${svc}-novel_templates-${Math.round((startMs - store.start) / 60000)}`,
+      service: svc,
+      category: "novel_error_pattern",
+      metric: "novel_templates",
+      startMs,
+      endMs,
+      confirmedAtMs: info.confirmedAtMs,
+      observed: info.count,
+      expected: 0,
+      deviation: info.total,
+      severity: info.total >= 15 ? "high" : "medium",
+      method: "",
+      evidenceIds: [],
+      ongoing: true,
+      windows: Math.max(1, w - info.startW + 1),
+      explanation: "",
+      limitations: [],
+    });
+  }
+
+  // 3. Multivariate Isolation Forest episodes (when uncovered)
+  if (det.ml.forestTrained) {
+    for (const svc of store.services) {
+      const feats = store.perService.get(svc);
+      if (!feats) continue;
+      let ep: { w: number; startMs: number; endMs: number; ifScore: number }[] = [];
+      let peak: { w: number; startMs: number; endMs: number; ifScore: number } | null = null;
+      const maxW = Math.min(toW, feats.length);
+      for (let w = det.baselineWindows; w < maxW; w++) {
+        const ms = det.ml.scores.get(`${svc}|${w}`);
+        if (!ms || !ms.anomalous || covered.has(`${svc}|${w}`)) continue;
+        const item = { w, startMs: ms.startMs, endMs: ms.endMs, ifScore: ms.ifScore };
+        if (ep.length && w - ep[ep.length - 1].w <= 2) {
+          ep.push(item);
+          if (!peak || item.ifScore > peak.ifScore) peak = item;
+        } else {
+          if (ep.length >= config.persistenceWindows && peak) {
+            const last = ep[ep.length - 1];
+            const prevAnom: Anomaly = {
+              id: `anom-${svc}-multivariate_if-${Math.round((ep[0].startMs - store.start) / 60000)}`,
+              service: svc,
+              category: "resource_saturation",
+              metric: "multivariate_if",
+              startMs: ep[0].startMs,
+              endMs: last.endMs,
+              confirmedAtMs: ep[config.persistenceWindows - 1].endMs,
+              observed: peak.ifScore,
+              expected: det.ml.threshold,
+              deviation: round((peak.ifScore - det.ml.threshold) / 0.05, 2),
+              severity: peak.ifScore >= det.ml.threshold + 0.12 ? "high" : peak.ifScore >= det.ml.threshold + 0.05 ? "medium" : "low",
+              method: "",
+              evidenceIds: [],
+              ongoing: true,
+              windows: ep.length,
+              explanation: "",
+              limitations: [],
+            };
+            pushWin(last.w + 1, prevAnom);
+          }
+          ep = [item];
+          peak = item;
+        }
+        if (ep.length >= config.persistenceWindows && peak) {
+          const anom: Anomaly = {
+            id: `anom-${svc}-multivariate_if-${Math.round((ep[0].startMs - store.start) / 60000)}`,
+            service: svc,
+            category: "resource_saturation",
+            metric: "multivariate_if",
+            startMs: ep[0].startMs,
+            endMs: item.endMs,
+            confirmedAtMs: ep[config.persistenceWindows - 1].endMs,
+            observed: peak.ifScore,
+            expected: det.ml.threshold,
+            deviation: round((peak.ifScore - det.ml.threshold) / 0.05, 2),
+            severity: peak.ifScore >= det.ml.threshold + 0.12 ? "high" : peak.ifScore >= det.ml.threshold + 0.05 ? "medium" : "low",
+            method: "",
+            evidenceIds: [],
+            ongoing: true,
+            windows: ep.length,
+            explanation: "",
+            limitations: [],
+          };
+          pushWin(w, anom);
+        }
+      }
+      if (ep.length >= config.persistenceWindows && peak) {
+        const last = ep[ep.length - 1];
+        pushWin(last.w + 1, {
+          id: `anom-${svc}-multivariate_if-${Math.round((ep[0].startMs - store.start) / 60000)}`,
+          service: svc,
+          category: "resource_saturation",
+          metric: "multivariate_if",
+          startMs: ep[0].startMs,
+          endMs: last.endMs,
+          confirmedAtMs: ep[config.persistenceWindows - 1].endMs,
+          observed: peak.ifScore,
+          expected: det.ml.threshold,
+          deviation: round((peak.ifScore - det.ml.threshold) / 0.05, 2),
+          severity: peak.ifScore >= det.ml.threshold + 0.12 ? "high" : peak.ifScore >= det.ml.threshold + 0.05 ? "medium" : "low",
+          method: "",
+          evidenceIds: [],
+          ongoing: true,
+          windows: ep.length,
+          explanation: "",
+          limitations: [],
+        });
+      }
+    }
+  }
+
+  return byWin;
 }

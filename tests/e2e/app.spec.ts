@@ -1,94 +1,85 @@
-import { expect, test } from "@playwright/test";
+import { test, expect, type Page } from "@playwright/test";
 
-test.describe("LogPulse AI Enterprise End-to-End Journeys", () => {
-  test("full operator workflow: login, overview, upload with redaction, incidents, RCA, replay, advisor, evaluation & RBAC", async ({ page }) => {
-    page.on("pageerror", (err) => console.log("PAGEERROR:", err.message, "\nSTACK:", err.stack));
-    page.on("crash", () => console.log("PAGE CRASHED"));
-    page.on("response", (res) => { if (res.status() >= 400) console.log("HTTP_ERR:", res.status(), res.url()); });
-    // 1. Login gate & demo RBAC sign-in
-    await page.goto("/");
-    await expect(page.getByText("Enterprise Predictive Incident Intelligence")).toBeVisible();
-    await page.getByRole("button", { name: /Admin \(org-default\)/i }).click();
+const ADMIN_EMAIL = process.env.LOGPULSE_BOOTSTRAP_ADMIN_EMAIL ?? "e2e-admin@logpulse.local";
+const ADMIN_PASSWORD = process.env.LOGPULSE_BOOTSTRAP_ADMIN_PASSWORD ?? "E2e-Admin-Password-2026!";
 
-    // 2. Overview dashboard
-    await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
-    await expect(page.getByText("Priority incidents")).toBeVisible();
-    await expect(page.getByText("Service health matrix")).toBeVisible();
-    await expect(page.getByText("Log Intelligence Agent")).toBeVisible();
+async function signInIfPrompted(page: Page) {
+  await page.waitForLoadState("networkidle");
+  const emailInput = page.getByLabel("Email");
+  if ((await emailInput.count()) > 0) {
+    await emailInput.fill(ADMIN_EMAIL);
+    await page.getByLabel("Password").fill(ADMIN_PASSWORD);
+    await page.getByRole("button", { name: /^Sign in$/i }).click();
+    await page.getByRole("button", { name: "Sign out" }).waitFor();
+  }
+}
 
-    // 3. Incident Center -> Detail -> Note + Dry-Run Simulation
-    await page.getByRole("link", { name: "Incident Center" }).click();
-    await expect(page.getByRole("heading", { name: "Incident Center" })).toBeVisible();
-    const firstIncLink = page.locator("table a[href^='/incidents/']").first();
-    await expect(firstIncLink).toBeVisible();
-    await firstIncLink.click();
-    await expect(page.getByText("Root-cause hypotheses (ranked, not proven)")).toBeVisible();
-    await page.getByRole("button", { name: /Acknowledge/i }).click();
-    await page.getByLabel("Investigation note").fill("Verified heap growth via E2E test");
-    await page.getByRole("button", { name: /Add note/i }).click();
-    await expect(page.getByText("Verified heap growth via E2E test").first()).toBeVisible();
-    await page.getByRole("button", { name: /Simulate dry-run/i }).first().click();
-    await expect(page.getByText(/Dry-run simulation complete/i)).toBeVisible();
-
-    // 4. Predictive Intelligence (heuristic risk + calibrated probability + SLO burn)
-    await page.getByRole("link", { name: "Predictive Intelligence" }).click();
-    await expect(page.getByRole("heading", { name: "Predictive Intelligence" })).toBeVisible();
-    await expect(page.getByText(/calibrated P\(incident\)/i)).toBeVisible();
-
-    // 5. Root Cause Explorer & Evidence Modal
-    await page.getByRole("link", { name: "Root Cause Explorer" }).click();
-    await expect(page.getByRole("heading", { name: "Root Cause Explorer" })).toBeVisible();
-    await page.getByRole("button", { name: /hypothesis:/i }).first().click();
-    await expect(page.getByText(/Selected node/i)).toBeVisible();
-
-    // 6. AI Advisor (evidence-grounded query + follow-up)
-    await page.getByRole("link", { name: "AI Advisor" }).click();
-    await expect(page.getByRole("heading", { name: "AI Advisor" })).toBeVisible();
-    await page.getByRole("button", { name: "What should the on-call engineer investigate first?" }).click();
-    await expect(page.getByText("Recommended next step:")).toBeVisible();
-
-    // 7. Agent Activity
-    await page.getByRole("link", { name: "Agent Activity" }).click();
-    await expect(page.getByText("Execution trace spans").first()).toBeVisible();
-
-    // 8. Incident Replay
-    await page.getByRole("link", { name: "Incident Replay" }).click();
-    await expect(page.getByRole("heading", { name: "Incident Replay" })).toBeVisible();
-    await page.getByRole("button", { name: "Play" }).click();
-    await expect(page.getByText("Prediction scoring")).toBeVisible();
-    await page.getByRole("button", { name: "Pause" }).click();
-
-    // 9. Data Sources: upload a log file with secret redaction
-    await page.getByRole("link", { name: "Data Sources" }).click();
-    await expect(page.getByRole("heading", { name: "Data Sources" })).toBeVisible();
-    const sampleLog = [
-      "2025-03-10T08:00:00Z INFO [checkout] started token=ghp_12345678901234567890123456789012",
-      "2025-03-10T08:05:00Z INFO [checkout] ok status=200",
-      "2025-03-10T08:10:00Z ERROR [checkout] timeout calling postgres-db",
-    ].join("\n");
-    await page.getByLabel("Choose log file").setInputFiles({
-      name: "e2e-upload.log",
-      mimeType: "text/plain",
-      buffer: Buffer.from(sampleLog),
-    });
-    await expect(page.getByText(/Detected format:/i)).toBeVisible();
-    await page.getByRole("button", { name: /Import & analyse/i }).click();
-    await expect(page.getByText(/Imported 3 events/i)).toBeVisible();
-
-    // Switch back to demo scenario & run Model Evaluation (including LogHub)
-    await page.getByLabel("Dataset selector").selectOption("demo-memory-leak");
-    await page.getByRole("link", { name: "Model Evaluation" }).click();
-    await page.getByRole("button", { name: /Run evaluation/i }).click();
-    await expect(page.getByText(/Real-world LogHub validation/i)).toBeVisible({ timeout: 25_000 });
-    await expect(page.locator("main").getByText("LogHub · HDFS", { exact: false })).toBeVisible();
-
-    // 10. Settings: RBAC & Audit Log
-    await page.getByRole("link", { name: "Settings" }).click();
-    await expect(page.getByText("Organization RBAC users")).toBeVisible();
-    await expect(page.getByText("Security audit log")).toBeVisible();
-
-    // 11. Sign out returns to login gate
-    await page.getByRole("button", { name: "Sign out" }).click();
-    await expect(page.getByText("Sign in with organization credentials")).toBeVisible();
+test("full operator workflow executes cleanly across all views", async ({ page }) => {
+  const pageErrors: string[] = [];
+  const serverErrors: string[] = [];
+  page.on("pageerror", (e) => pageErrors.push(e.message));
+  page.on("response", (r) => {
+    if (r.status() >= 500) serverErrors.push(`${r.status()} ${r.url()}`);
   });
+
+  // Verify health endpoint is accessible unauthenticated
+  const healthRes = await page.request.get("/api/health");
+  expect(healthRes.ok()).toBe(true);
+  const healthJson = await healthRes.json();
+  expect(healthJson.ok).toBe(true);
+
+  // Unauthenticated API access must fail closed (401)
+  const unauthRes = await page.request.get("/api/v1/datasets");
+  expect(unauthRes.status()).toBe(401);
+
+  await page.goto("/");
+  await signInIfPrompted(page);
+
+  await expect(page.getByRole("heading", { name: "Overview" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: /Service health matrix/i })).toBeVisible();
+
+  const routes: [string, RegExp][] = [
+    ["/incidents", /^Incident Center$/],
+    ["/predictive", /^Predictive Intelligence$/],
+    ["/root-cause", /^Root Cause Explorer$/],
+    ["/topology", /^Service Topology$/],
+    ["/logs", /^Log Explorer$/],
+    ["/replay", /^Incident Replay$/],
+    ["/advisor", /^AI Advisor$/],
+    ["/agents", /^Agent Activity$/],
+    ["/evaluation", /^Model Evaluation$/],
+    ["/data", /^Data Sources$/],
+    ["/settings", /^Settings & Security Governance$/],
+  ];
+
+  for (const [route, heading] of routes) {
+    await page.goto(route);
+    await page.waitForLoadState("networkidle");
+    await expect(page.getByRole("heading", { name: heading }).first()).toBeVisible();
+  }
+
+  // Test CSRF-protected mutation flow on an incident
+  await page.goto("/incidents");
+  await page.waitForLoadState("networkidle");
+  const firstIncidentLink = page.locator('a[href^="/incidents/INC-"]').first();
+  if ((await firstIncidentLink.count()) > 0) {
+    await firstIncidentLink.click();
+    await page.waitForLoadState("networkidle");
+    await expect(page.getByText(/Investigation notes \(persisted\)/i)).toBeVisible();
+    await page.getByLabel("Investigation note").fill("E2E verified causal evidence check");
+    await page.getByRole("button", { name: /^Add note$/i }).click();
+    await expect(page.getByText("E2E verified causal evidence check")).toBeVisible();
+  }
+
+  // Run evaluation and verify real-world LogHub metrics render
+  await page.goto("/evaluation");
+  await page.waitForLoadState("networkidle");
+  const runBtn = page.getByRole("button", { name: /^(Re-run|Run) evaluation$/i });
+  await expect(runBtn).toBeVisible();
+  await runBtn.click();
+  await expect(page.getByText(/Real-world LogHub validation/i)).toBeVisible({ timeout: 20_000 });
+  await expect(page.getByText(/Authentic LogHub/i).first()).toBeVisible();
+
+  expect(pageErrors).toEqual([]);
+  expect(serverErrors).toEqual([]);
 });

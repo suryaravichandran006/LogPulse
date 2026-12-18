@@ -183,4 +183,7 @@ export interface PersistenceStore {
   updateJob(orgId: string, id: string, patch: Partial<Pick<JobRecord, "status" | "progress" | "message" | "result" | "error">>): Promise<JobRecord | null>;
   getJob(orgId: string, id: string): Promise<JobRecord | null>;
   listJobs(orgId: string, limit?: number): Promise<JobRecord[]>;
+
+  // Distributed rate limiting
+  consumeRateLimit(key: string, limit: number, windowMs: number): Promise<{ allowed: boolean; limit: number; remaining: number; retryAfterSec: number }>;
 }

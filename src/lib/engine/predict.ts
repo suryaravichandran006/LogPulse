@@ -12,7 +12,8 @@ import { SEV_RANK, metricDefs, METRIC_LABEL, fmtMetric, type Detection } from ".
 import { buildAdjacency, serviceConfig, TIER_WEIGHT, transitive } from "./topology";
 import { clamp, round, theilSen } from "./util";
 import {
-  calibrationInfo, extractCausalPredictionFeatures, predictFailureProbability, trendResidualBand, type TrainedFailureModel,
+  calibrationInfo, extractCausalPredictionFeatures, predictFailureProbability, trendResidualBand,
+  type FeatureExtractCache, type TrainedFailureModel,
 } from "./ml-predict";
 
 export function riskClassOf(score: number, config: AnalysisConfig): RiskClass {
@@ -80,6 +81,16 @@ export function predict(
   const evidence: Record<string, Evidence> = {};
   const wsum = Object.values(config.riskWeights).reduce((a, b) => a + b, 0);
   const slopeCache = new Map<string, ReturnType<typeof theilSen>>();
+  const defsCache = new Map<string, ReturnType<typeof metricDefs>>();
+  const getDefs = (svc: string) => {
+    let d = defsCache.get(svc);
+    if (!d) {
+      d = metricDefs(config, svc);
+      defsCache.set(svc, d);
+    }
+    return d;
+  };
+  const featCache: FeatureExtractCache = { dependsOn, defsByService: defsCache, slopeByKey: slopeCache };
 
   for (const service of store.services) {
     const feats = store.perService.get(service)!;
@@ -129,7 +140,7 @@ export function predict(
     let detNote = "No metric is trending toward its limit.";
     for (const fm of FORECAST_METRICS) {
       const b = det.baselines.get(`${service}|${fm.key}`);
-      const def = metricDefs(config, service).find((d) => d.key === fm.key);
+      const def = getDefs(service).find((d) => d.key === fm.key);
       if (!b || !def?.crit) continue;
       const s = lastSeries(store, config, service, fm.key, availW, config.forecastWindows);
       if (s.length < config.forecastWindows) continue;
@@ -197,7 +208,7 @@ export function predict(
     const score = round(factors.reduce((a, f) => a + f.contribution, 0), 1);
     const kinds = new Set(mine.flatMap((a) => a.evidenceIds.map((e) => (e.endsWith("-logs") ? "logs" : "metrics"))));
     const strength = Math.round(100 * (0.4 * clamp(kinds.size / 2) + 0.3 * persistence + 0.3 * (sufficiency === "sufficient" ? 1 : 0.5)));
-    const mlFeat = extractCausalPredictionFeatures(store, det, anomalies, config, service, lastW, horizon);
+    const mlFeat = extractCausalPredictionFeatures(store, det, anomalies, config, service, lastW, horizon, featCache);
     const failureProbability = failureModel && mlFeat ? predictFailureProbability(failureModel, mlFeat.features) : null;
     const probabilityCalibration = failureModel ? calibrationInfo(failureModel) : undefined;
     risks.set(service, {
@@ -223,7 +234,7 @@ export function predict(
     const mineActive = active.filter((a) => a.service === service);
     for (const fm of FORECAST_METRICS) {
       const b = det.baselines.get(`${service}|${fm.key}`);
-      const def = metricDefs(config, service).find((d) => d.key === fm.key);
+      const def = getDefs(service).find((d) => d.key === fm.key);
       if (!b || !def?.crit) continue;
       const activeOnMetric = mineActive.some((a) => a.metric === fm.key);
       const s = lastSeries(store, config, service, fm.key, availW, config.forecastWindows);
@@ -257,14 +268,18 @@ export function predict(
       const now = availEnd;
       const resBand = trendResidualBand(s.map((p) => p.t / 60000), s.map((p) => p.v), fit.slope, fit.intercept);
       const etaMid = (thr - cur) / fit.slope;
-      const etaLo = fit.slopeHi > 0 ? Math.max(0, (thr - (cur + resBand * 0.5)) / fit.slopeHi) : etaMid;
-      const etaHi = fit.slopeLo > 0 ? (thr - Math.max(0, cur - resBand * 0.5)) / fit.slopeLo : 1440;
+      const rawLo = fit.slopeHi > 0 ? Math.max(0, (thr - (cur + resBand * 0.5)) / fit.slopeHi) : etaMid;
+      const rawHi = fit.slopeLo > 0 ? (thr - Math.max(0, cur - resBand * 0.5)) / fit.slopeLo : 1440;
+      const etaLo = Math.min(rawLo, etaMid);
+      const etaHi = Math.max(rawHi, etaMid);
       const hi = Math.min(etaHi, 1440);
       const span = Math.min(Math.max(etaHi < 1440 ? etaHi * 1.1 : horizon * 2, horizon), 240);
       const proj: Prediction["projection"] = [];
       for (let dt = 0; dt <= span; dt += Math.max(5, Math.round(span / 24))) {
-        const tm = (now - s[s.length - 1].t) / 60000;
-        proj.push({ t: now + dt * 60000, v: round(cur + fit.slope * (dt + tm * 0), 3), lo: round(cur + fit.slopeLo * dt - resBand, 3), hi: round(cur + fit.slopeHi * dt + resBand, 3) });
+        const midVal = cur + fit.slope * dt;
+        const loVal = Math.min(midVal, cur + fit.slopeLo * dt - resBand);
+        const hiVal = Math.max(midVal, cur + fit.slopeHi * dt + resBand);
+        proj.push({ t: now + dt * 60000, v: round(midVal, 3), lo: round(loVal, 3), hi: round(hiVal, 3) });
       }
       const within = etaLo <= horizon;
       const fId = `ev-forecast-${service}-${fm.key}`;

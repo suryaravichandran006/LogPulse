@@ -6,8 +6,25 @@ import type { AnomalySeverity, HealthStatus, RiskClass } from "@/lib/engine/type
 
 export const cx = clsx;
 
+function readCsrfCookie(): string | null {
+  if (typeof document === "undefined") return null;
+  const m = document.cookie.match(/(?:^|;\s*)lp_csrf=([^;]+)/);
+  return m ? decodeURIComponent(m[1]) : null;
+}
+
 export async function api<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(path, { ...init, headers: { "Content-Type": "application/json", ...(init?.headers ?? {}) } });
+  const method = (init?.method ?? "GET").toUpperCase();
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(init?.headers as Record<string, string> | undefined),
+  };
+  if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+    const csrf = readCsrfCookie();
+    if (csrf && !headers["X-CSRF-Token"] && !headers["x-csrf-token"]) {
+      headers["X-CSRF-Token"] = csrf;
+    }
+  }
+  const res = await fetch(path, { ...init, headers });
   const data = await res.json().catch(() => null);
   if (!res.ok) {
     const d = data?.error?.details as string[] | undefined;

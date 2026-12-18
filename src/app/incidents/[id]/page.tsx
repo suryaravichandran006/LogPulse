@@ -71,7 +71,7 @@ export default function IncidentDetail() {
         <div className="mt-2 flex flex-wrap items-center gap-1.5 text-[11px] text-mute">
           Feedback:
           {[["true_positive", "True positive"], ["incorrect_root_cause", "Incorrect root cause"]].map(([l, t]) => <Btn key={l} variant="ghost" onClick={() => feedback(l)}>{t}</Btn>)}
-          {wf?.owner && <span className="flex items-center gap-1"><UserRound className="h-3 w-3" /> Owner: {wf.owner} (simulated)</span>}
+          {wf?.owner && <span className="flex items-center gap-1"><UserRound className="h-3 w-3" /> Owner: {wf.owner}</span>}
         </div>
       </Card>
       <div className="grid gap-4 lg:grid-cols-3">
@@ -168,7 +168,7 @@ export default function IncidentDetail() {
           </ul>
         </Card>
       )}
-      <Card title="Investigation notes (local)">
+      <Card title="Investigation notes (persisted)">
         <ul className="mb-2 space-y-1 text-[12px]">{(wf?.notes ?? []).map((n, i) => <li key={i}><span className="text-mute">{n.at.slice(0, 16).replace("T", " ")}</span> — {n.text}</li>)}{!wf?.notes.length && <li className="text-mute">No notes yet.</li>}</ul>
         <form className="flex gap-2" onSubmit={(e) => { e.preventDefault(); if (note.trim()) { patch({ note }); setNote(""); } }}>
           <input className={`${inputCls} flex-1`} value={note} onChange={(e) => setNote(e.target.value)} placeholder="Add an investigation note…" maxLength={2000} aria-label="Investigation note" />

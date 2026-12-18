@@ -40,6 +40,7 @@ interface Core {
   failed: string[];
   runId: string;
   createdAt: string;
+  hasEvidence: boolean;
 }
 
 export interface PipelineContext {
@@ -107,10 +108,10 @@ function runAgent<T>(agent: AgentName, fn: () => T, describe: (r: T) => Partial<
   return { result: null, exec };
 }
 
-function computeCore(ctx: PipelineContext, eff: number, horizon: number): Core {
+function computeCore(ctx: PipelineContext, eff: number, horizon: number, needEvidence = true): Core {
   const key = `${eff}|${horizon}`;
   const hit = ctx.cores.get(key);
-  if (hit) return hit;
+  if (hit && (!needEvidence || hit.hasEvidence)) return hit;
   const { store, det, config, input } = ctx;
   const availW = availableWindows(store, eff);
   const agents: AgentExecution[] = [];
@@ -118,7 +119,7 @@ function computeCore(ctx: PipelineContext, eff: number, horizon: number): Core {
   const nEvents = countUpTo(input.events, eff);
 
   const a1Start = Date.now();
-  const a1 = runAgent("Log Intelligence Agent", () => anomaliesAsOf(store, det, config, eff), (r) => {
+  const a1 = runAgent("Log Intelligence Agent", () => anomaliesAsOf(store, det, config, eff, { skipEvidence: !needEvidence }), (r) => {
     const msgOut: AgentMessage[] = [{
       from: "Log Intelligence Agent",
       to: "Correlation & Root Cause Agent",
@@ -192,6 +193,7 @@ function computeCore(ctx: PipelineContext, eff: number, horizon: number): Core {
     eff, anomalies: an.anomalies, evidence: { ...an.evidence, ...corr.evidence, ...pr.evidence }, benign: an.benign, incidents: corr.incidents, edges: corr.edges,
     risks: pr.risks, predictions: pr.predictions, lastData: pr.lastData, agents, failed,
     runId: `run-${shortHash(`${input.dataset.id}|${ctx.hash}|${eff}|${horizon}|${Date.now()}`, 8)}`, createdAt: new Date().toISOString(),
+    hasEvidence: needEvidence,
   };
   ctx.cores.set(key, core);
   if (ctx.cores.size > 600) ctx.cores.delete(ctx.cores.keys().next().value as string);
@@ -244,7 +246,7 @@ export function analyzeAt(ctx: PipelineContext, asOfReq: number | null, horizonR
         .sort((a, b) => b.similarity - a.similarity)
         .slice(0, 3);
     }
-    for (const inc of core.incidents) inc.graph = buildEvidenceGraph(inc, core.anomalies, recs, core.edges, config, store);
+    for (const inc of core.incidents) inc.graph = buildEvidenceGraph(inc, core.anomalies, recs, core.edges, config, store, eff);
     return recs;
   }, (r) => ({
     outputCount: r.length, outputLabel: "recommendations",
@@ -369,7 +371,7 @@ export function analyzeAt(ctx: PipelineContext, asOfReq: number | null, horizonR
       riskTimeline.push({ ts: t, system: 0, perService: {}, incidents: 0 });
       continue;
     }
-    const c = computeCore(ctx, t, horizon);
+    const c = computeCore(ctx, t, horizon, false);
     const per: Record<string, number> = {};
     c.risks.forEach((r, s) => (per[s] = r.score));
     riskTimeline.push({ ts: t, system: Math.max(0, ...Object.values(per)), perService: per, incidents: c.incidents.filter((i) => i.riskScore >= config.warningRiskThreshold).length });
@@ -419,7 +421,7 @@ export function analyzeAt(ctx: PipelineContext, asOfReq: number | null, horizonR
     predictions: core.predictions, recommendations: recs, evidence: core.evidence,
     topology: { nodes: services.map((s) => ({ id: s.service, label: s.label, tier: s.tier })), edges: edges.filter((e) => nodeIds.has(e.from) && nodeIds.has(e.to)) },
     riskTimeline, activity, benign: core.benign, agents,
-    system: { health: known.length ? worst : "unknown", riskScore: round(sysRisk, 1), riskClass: riskClassOf(sysRisk, config), servicesAtRisk: services.filter((s) => s.status === "at_risk" || s.status === "critical").length, activeIncidents: core.incidents.filter((i) => i.active).length, criticalAnomalies: core.anomalies.filter((a) => a.severity === "critical" && a.ongoing).length, coverage: nodeIds.size ? round(known.length / nodeIds.size, 2) : 0 },
+    system: { health: known.length ? worst : "unknown", riskScore: round(sysRisk, 1), riskClass: riskClassOf(sysRisk, config), servicesAtRisk: services.filter((s) => s.status === "at_risk" || s.status === "critical").length, activeIncidents: core.incidents.filter((i) => i.active).length, criticalAnomalies: core.anomalies.filter((a) => a.severity === "critical" && a.ongoing).length, coverage: nodeIds.size ? round(known.length / nodeIds.size, 2) : 0, thresholds: { ...config.riskThresholds } },
     warnings,
   };
   void clamp;

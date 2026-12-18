@@ -61,7 +61,7 @@ export default function Agents() {
           <li>Execution order: Log Intelligence → Correlation &amp; Root Cause → Predictive Risk → Remediation → Advisor. Each stage depends on the previous stage&apos;s output, so there is no unsafe parallelism.</li>
           <li>Failed agents are retried once; dependent agents are skipped and the run is marked <i>partial</i> with the successful outputs preserved.</li>
           <li>Bounded execution: no autonomous loops; each agent runs once per analysis time. Replay requests are cancelled client-side when superseded.</li>
-          <li>The Advisor Agent is a deterministic retrieval-and-template engine; no LLM is called.</li>
+          <li>Advisor grounding: deterministic retrieval-and-template synthesis by default; when an external LLM provider is configured, inputs are redacted via org policies and prompt-injection defenses before sending, with automatic deterministic fallback on failure.</li>
         </ul>
       </Card>
     </div>

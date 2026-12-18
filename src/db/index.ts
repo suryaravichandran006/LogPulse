@@ -30,5 +30,14 @@ export function getDb(): NodePgDatabase<typeof schema> | null {
   return globalForDb.__arenaNextJsDb;
 }
 
+export async function closeDbPool(): Promise<void> {
+  const p = globalForDb.__arenaNextJsPostgresqlPool;
+  if (p) {
+    globalForDb.__arenaNextJsPostgresqlPool = undefined;
+    globalForDb.__arenaNextJsDb = undefined;
+    await p.end().catch(() => {});
+  }
+}
+
 export const pool = getPool();
 export const db = getDb();

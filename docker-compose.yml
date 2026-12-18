@@ -1,49 +1,60 @@
 services:
   postgres:
     image: postgres:16-alpine
-    restart: unless-stopped
     environment:
-      POSTGRES_USER: ${POSTGRES_USER:-postgres}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_USER: ${POSTGRES_USER:-logpulse}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD before starting Docker Compose}
       POSTGRES_DB: ${POSTGRES_DB:-logpulse}
-    ports:
-      - "${POSTGRES_PORT:-5432}:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
       - ./drizzle/0000_init.sql:/docker-entrypoint-initdb.d/0000_init.sql:ro
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-postgres} -d ${POSTGRES_DB:-logpulse}"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-logpulse} -d ${POSTGRES_DB:-logpulse}"]
       interval: 5s
       timeout: 5s
       retries: 10
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
 
-  logpulse:
+  app:
     build:
       context: .
       dockerfile: Dockerfile
-    restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
     ports:
-      - "${PORT:-3000}:3000"
+      - "127.0.0.1:3000:3000"
     environment:
       NODE_ENV: production
+      DATABASE_URL: postgresql://${POSTGRES_USER:-logpulse}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-logpulse}
       LOGPULSE_STORAGE_MODE: postgres
-      LOGPULSE_AUTO_INIT_DB: "true"
-      LOGPULSE_AUTH_MODE: ${LOGPULSE_AUTH_MODE:-demo}
-      LOGPULSE_SESSION_SECRET: ${LOGPULSE_SESSION_SECRET:-change-this-in-production-to-a-32-byte-secret}
-      DATABASE_URL: postgresql://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@postgres:5432/${POSTGRES_DB:-logpulse}
-      LOGPULSE_LLM_PROVIDER: ${LOGPULSE_LLM_PROVIDER:-none}
-      LOGPULSE_LLM_MODEL: ${LOGPULSE_LLM_MODEL:-}
+      LOGPULSE_AUTH_MODE: enforced
+      LOGPULSE_SESSION_SECRET: ${LOGPULSE_SESSION_SECRET:?Set a strong 32+ char LOGPULSE_SESSION_SECRET}
+      LOGPULSE_BOOTSTRAP_ADMIN_EMAIL: ${LOGPULSE_BOOTSTRAP_ADMIN_EMAIL:-}
+      LOGPULSE_BOOTSTRAP_ADMIN_PASSWORD: ${LOGPULSE_BOOTSTRAP_ADMIN_PASSWORD:-}
+      LOGPULSE_BOOTSTRAP_ORG_NAME: ${LOGPULSE_BOOTSTRAP_ORG_NAME:-Default Workspace}
+      LOGPULSE_SECURE_COOKIE: ${LOGPULSE_SECURE_COOKIE:-false}
+      LOGPULSE_RETENTION_DAYS: ${LOGPULSE_RETENTION_DAYS:-30}
+      LOGPULSE_LLM_PROVIDER: ${LOGPULSE_LLM_PROVIDER:-disabled}
       LOGPULSE_LLM_API_KEY: ${LOGPULSE_LLM_API_KEY:-}
-      LOGPULSE_LLM_BASE_URL: ${LOGPULSE_LLM_BASE_URL:-}
+      LOGPULSE_LLM_MODEL: ${LOGPULSE_LLM_MODEL:-}
+      OIDC_ISSUER_URL: ${OIDC_ISSUER_URL:-}
+      OIDC_CLIENT_ID: ${OIDC_CLIENT_ID:-}
+      OIDC_CLIENT_SECRET: ${OIDC_CLIENT_SECRET:-}
+      OIDC_REDIRECT_URI: ${OIDC_REDIRECT_URI:-}
     healthcheck:
-      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/health').then((r)=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 15s
       timeout: 5s
-      start_period: 15s
       retries: 5
+      start_period: 20s
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
 
 volumes:
   pgdata:

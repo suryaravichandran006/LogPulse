@@ -305,6 +305,7 @@ export interface ProbabilityCalibration {
   calibrated: boolean;
   brierScore: number | null;
   ece: number | null;
+  suppressionReason?: string;
 }
 
 export interface ServiceRisk {
@@ -544,7 +545,7 @@ export interface AnalysisResult {
   activity: ActivityEntry[];
   benign: BenignNote[];
   agents: AgentExecution[];
-  system: { health: HealthStatus; riskScore: number; riskClass: RiskClass; servicesAtRisk: number; activeIncidents: number; criticalAnomalies: number; coverage: number };
+  system: { health: HealthStatus; riskScore: number; riskClass: RiskClass; servicesAtRisk: number; activeIncidents: number; criticalAnomalies: number; coverage: number; thresholds?: { moderate: number; high: number; critical: number } };
   warnings: string[];
 }
 

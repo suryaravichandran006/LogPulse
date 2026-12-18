@@ -60,20 +60,22 @@ const FAIL_TYPES = new Set(["error", "timeout", "upstream_error"]);
 
 export function buildFeatureStore(events: LogEvent[], templates: LogTemplate[], config: AnalysisConfig): FeatureStore {
   const t0 = performance.now();
-  const windowMs = config.windowMinutes * 60000;
+  let windowMs = config.windowMinutes * 60000;
   const start = events.length ? Math.floor(events[0].timestamp / 60000) * 60000 : 0;
   const end = events.length ? events[events.length - 1].timestamp : 0;
-  const nWindows = events.length ? Math.floor((end - start) / windowMs) + 1 : 0;
-  const duration = end - start;
-  let baselineMs = config.baselineMinutes * 60000;
-  let baselineShortened = false;
-  if (duration > 0 && baselineMs > duration * 0.5) {
-    baselineMs = Math.floor(duration * 0.4 / windowMs) * windowMs;
-    baselineShortened = true;
+  let nWindows = events.length ? Math.floor((end - start) / windowMs) + 1 : 0;
+  // Cap window count on ultra-sparse multi-month logs to prevent OOM
+  if (nWindows > 4500 && events.length > 0) {
+    const stepMin = Math.ceil((end - start) / 4000 / 60000);
+    windowMs = Math.max(windowMs, stepMin * 60000);
+    nWindows = Math.floor((end - start) / windowMs) + 1;
   }
+  const duration = end - start;
+  const baselineMs = config.baselineMinutes * 60000;
+  const baselineShortened = duration > 0 && duration < baselineMs;
   const byService = new Map<string, LogEvent[]>();
   const eventIndex = new Map<string, LogEvent>();
-  const acc = new Map<string, { feats: WindowFeat[]; sums: Map<string, number>[]; durs: number[][]; ids: Map<string, [string, string]>[] }>();
+  const acc = new Map<string, { feats: WindowFeat[]; durs: Map<number, number[]> }>();
   const errTemplateEvents = new Map<string, LogEvent[]>();
   const deployments: LogEvent[] = [];
   const restarts: LogEvent[] = [];
@@ -91,9 +93,7 @@ export function buildFeatureStore(events: LogEvent[], templates: LogTemplate[], 
           w, startMs: start + w * windowMs, endMs: start + (w + 1) * windowMs, total: 0, count: 0, errorCount: 0, warnCount: 0, timeoutCount: 0,
           retryCount: 0, restartCount: 0, errTemplates: {}, metrics: {}, p95Duration: null, durationN: 0,
         })),
-        sums: Array.from({ length: nWindows }, () => new Map()),
-        durs: Array.from({ length: nWindows }, () => []),
-        ids: Array.from({ length: nWindows }, () => new Map()),
+        durs: new Map(),
       });
     }
     list.push(e);
@@ -129,7 +129,14 @@ export function buildFeatureStore(events: LogEvent[], templates: LogTemplate[], 
     if (/time(d)?[ -]?out|deadline exceeded/i.test(e.message)) f.timeoutCount++;
     if (e.event_type === "retry") f.retryCount++;
     if (e.event_type === "restart") f.restartCount++;
-    if (e.duration_ms != null) a.durs[w].push(e.duration_ms);
+    if (e.duration_ms != null) {
+      let arr = a.durs.get(w);
+      if (!arr) {
+        arr = [];
+        a.durs.set(w, arr);
+      }
+      arr.push(e.duration_ms);
+    }
     if (e.trace_id) {
       let l = traces.get(e.trace_id);
       if (!l) traces.set(e.trace_id, (l = []));
@@ -139,12 +146,12 @@ export function buildFeatureStore(events: LogEvent[], templates: LogTemplate[], 
   }
   const perService = new Map<string, WindowFeat[]>();
   for (const [svc, a] of acc) {
-    a.feats.forEach((f, w) => {
-      if (a.durs[w].length >= 5) {
-        f.p95Duration = quantile(a.durs[w], 0.95);
-        f.durationN = a.durs[w].length;
+    for (const [w, durs] of a.durs) {
+      if (durs.length >= 5) {
+        a.feats[w].p95Duration = quantile(durs, 0.95);
+        a.feats[w].durationN = durs.length;
       }
-    });
+    }
     perService.set(svc, a.feats);
   }
 
@@ -205,6 +212,8 @@ export function windowValue(f: WindowFeat, key: string, cfg: AnalysisConfig): nu
       if (f.total === 0) return null;
       return f.restartCount;
     }
+    case "p95_duration":
+      return f.p95Duration;
     default: {
       const m = f.metrics[key as MetricName];
       return m ? m.mean : null;

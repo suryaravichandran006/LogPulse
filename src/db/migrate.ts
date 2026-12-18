@@ -161,6 +161,12 @@ const MIGRATION_STATEMENTS = [
     updated_at timestamptz NOT NULL DEFAULT now()
   )`,
   `CREATE INDEX IF NOT EXISTS jobs_org_status_idx ON background_jobs (org_id, status)`,
+  `CREATE TABLE IF NOT EXISTS rate_limits (
+    key text PRIMARY KEY,
+    count integer NOT NULL DEFAULT 0,
+    reset_at timestamptz NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS rate_limits_reset_idx ON rate_limits (reset_at)`,
 ];
 
 let migrated = false;

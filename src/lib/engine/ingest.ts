@@ -1,6 +1,6 @@
 import { METRIC_NAMES } from "./types";
 import type { AttrValue, EventType, IngestionReport, LogEvent, LogSeverity, LogTemplate, MetricName, RejectedRecord } from "./types";
-import { redact, redactAttrs, type RedactionOptions } from "./redact";
+import { compileRedactor, redact, redactAttrs, redactUnknown, type RedactionOptions } from "./redact";
 import { shortHash } from "./util";
 
 export class IngestError extends Error {
@@ -256,17 +256,25 @@ function parseTextLine(line: string, format: string, filename: string): Raw | nu
     const reqMatch = /\b(req-[0-9a-f-]+)\b/i.exec(m[6] ?? "");
     const statusMatch = /\bstatus:\s*(\d{3})\b/i.exec(m[7]);
     const timeMatch = /\btime:\s*(\d+(?:\.\d+)?)\b/i.exec(m[7]);
+    const tookMatch = /\bTook\s+(\d+(?:\.\d+)?)\s+seconds\s+to\s+(?:spawn|build)\b/i.exec(m[7]);
+    const instMatch = /\[instance:\s*([0-9a-f-]{8,})\]/i.exec(m[7]);
     const svcMatch = /^(nova-[a-z-]+|neutron-[a-z-]+|cinder-[a-z-]+|glance-[a-z-]+|keystone[a-z-]*)/i.exec(m[1]);
+    const durMs = timeMatch
+      ? Math.round(Number(timeMatch[1]) * 1000)
+      : tookMatch
+        ? Math.round(Number(tookMatch[1]) * 1000)
+        : null;
     return {
       timestamp: m[2],
       pid: m[3],
       severity: m[4],
       service: svcMatch ? svcMatch[1].toLowerCase() : m[5].split(".")[0].toLowerCase(),
       component: m[5],
+      instance_id: instMatch ? instMatch[1] : null,
       trace_id: reqMatch ? reqMatch[1] : null,
       status_code: statusMatch ? Number(statusMatch[1]) : null,
-      duration_ms: timeMatch ? Math.round(Number(timeMatch[1]) * 1000) : null,
-      response_time: timeMatch ? Math.round(Number(timeMatch[1]) * 1000) : null,
+      duration_ms: durMs,
+      response_time: durMs,
       message: m[7],
     };
   }
@@ -318,8 +326,12 @@ export function detectAndParse(text: string, filename = "upload"): ParsedInput {
   const rejected: RejectedRecord[] = [];
   const records: ParsedInput["records"] = [];
   const reject = (line: number, reason: string, raw: string) => {
-    if (rejected.length < LIMITS.maxRejectedSample) rejected.push({ line, reason, raw: raw.slice(0, 300) });
-    else rejected.push({ line, reason, raw: "" });
+    if (rejected.length < LIMITS.maxRejectedSample) {
+      const safeRaw = redact(raw.slice(0, 300), { emails: true, customPatterns: [] }).text;
+      rejected.push({ line, reason, raw: safeRaw });
+    } else {
+      rejected.push({ line, reason, raw: "" });
+    }
   };
 
   // JSON document (array or wrapper object)
@@ -480,7 +492,7 @@ export function ingestText(text: string, opts: IngestOptions): IngestResult {
   return ingestParsed(parsed, opts);
 }
 
-export function previewText(text: string, filename?: string) {
+export function previewText(text: string, filename?: string, redaction: RedactionOptions = { emails: true, customPatterns: [] }) {
   const parsed = detectAndParse(text, filename);
   const keys = new Set<string>();
   parsed.records.slice(0, 200).forEach((r) => Object.keys(r.raw).forEach((k) => keys.add(k)));
@@ -490,19 +502,21 @@ export function previewText(text: string, filename?: string) {
     totalLines: parsed.totalLines,
     fields: [...keys],
     suggestedMapping: suggestMapping([...keys]),
-    sample: parsed.records.slice(0, 12).map((r) => r.raw),
-    rejectedSample: parsed.rejected.slice(0, 10),
+    sample: parsed.records.slice(0, 12).map((r) => redactUnknown(r.raw, redaction)),
+    rejectedSample: parsed.rejected.slice(0, 10).map((r) => ({ ...r, raw: redact(r.raw, redaction).text })),
     rejectedCount: parsed.rejected.length,
   };
 }
 
 export function ingestParsed(parsed: ParsedInput, opts: IngestOptions): IngestResult {
+  const runRedact = compileRedactor(opts.redaction);
   const keys = new Set<string>();
   parsed.records.slice(0, 500).forEach((r) => Object.keys(r.raw).forEach((k) => keys.add(k)));
   const mapping: Mapping = { ...suggestMapping([...keys]), ...(opts.mapping ?? {}) };
-  const rejected = [...parsed.rejected];
+  const rejected = parsed.rejected.map((r) => ({ ...r, raw: r.raw ? runRedact(r.raw).text : "" }));
   const rejectedAdd = (line: number, reason: string, raw: string) => {
-    rejected.push({ line, reason, raw: rejected.length < LIMITS.maxRejectedSample ? raw.slice(0, 300) : "" });
+    const safeRaw = rejected.length < LIMITS.maxRejectedSample ? runRedact(raw.slice(0, 300)).text : "";
+    rejected.push({ line, reason, raw: safeRaw });
   };
   const seen = new Set<string>();
   const events: LogEvent[] = [];
@@ -557,8 +571,8 @@ export function ingestParsed(parsed: ParsedInput, opts: IngestOptions): IngestRe
       if (!msgRaw && Object.keys(metrics).length === 0) {
         msgRaw = "(empty message)";
       }
-      const mr = redact(msgRaw, opts.redaction);
-      const ar = redactAttrs(attrsRaw, opts.redaction);
+      const mr = runRedact(msgRaw);
+      const ar = redactAttrs(attrsRaw, opts.redaction, runRedact);
       redactions += mr.count + ar.count;
       let severity = normalizeSeverity(get(raw, "severity"));
       if (severity === "unknown") {
@@ -619,7 +633,13 @@ export function ingestParsed(parsed: ParsedInput, opts: IngestOptions): IngestRe
     }
   }
 
-  events.sort((a, b) => a.timestamp - b.timestamp || a.source_reference.localeCompare(b.source_reference, undefined, { numeric: true }));
+  const lineByEvent = new WeakMap<LogEvent, number>();
+  // Preserve line order on timestamp ties in O(1) without slow localeCompare
+  events.forEach((e) => {
+    const idx = e.source_reference.lastIndexOf(":");
+    lineByEvent.set(e, idx >= 0 ? Number(e.source_reference.slice(idx + 1)) || 0 : 0);
+  });
+  events.sort((a, b) => a.timestamp - b.timestamp || (lineByEvent.get(a) ?? 0) - (lineByEvent.get(b) ?? 0));
   const pad = String(events.length).length;
   events.forEach((e, i) => (e.event_id = `evt-${String(i + 1).padStart(Math.max(6, pad), "0")}`));
 
