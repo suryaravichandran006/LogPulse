@@ -4,6 +4,10 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
   verify:
@@ -31,10 +35,6 @@ jobs:
           cache: npm
 
       - run: npm ci
-      - name: Restore missing LogHub files from the manifest
-        run: node scripts/fetch-loghub.mjs --fetch
-      - name: Verify LogHub dataset checksums
-        run: node scripts/fetch-loghub.mjs --verify
       - name: Lint
         run: npm run lint
       - name: Typecheck
@@ -42,17 +42,66 @@ jobs:
       - name: Dependency vulnerability scan (production)
         run: npm audit --omit=dev --audit-level=high
       - name: Run unit, ML, leakage, and API security tests
-        run: npm test
+        run: npm test -- --exclude "**/loghub-authentic.test.ts"
       - name: Verify SQL schema migrations against PostgreSQL
         run: |
-          PGPASSWORD=ci-postgres-password psql -h localhost -U logpulse -d logpulse -f drizzle/0000_init.sql
+          for migration in drizzle/*.sql; do
+            PGPASSWORD=ci-postgres-password psql -v ON_ERROR_STOP=1 -h localhost -U logpulse -d logpulse -f "$migration"
+          done
+      - name: Verify PostgreSQL ingestion and maintenance
+        env:
+          LOGPULSE_TELEMETRY_TEST_DATABASE_URL: postgresql://logpulse:ci-postgres-password@localhost:5432/logpulse
+        run: npm test -- src/lib/server/telemetry.test.ts
       - name: Production build
         env:
           LOGPULSE_STORAGE_MODE: local
         run: npm run build
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
-      - name: Run Playwright E2E suite
-        run: npm run test:e2e
+      - name: Run Playwright E2E suite (offline fixtures)
+        env:
+          LOGPULSE_E2E_DATASET_PROVENANCE: synthetic-fallback
+        run: |
+          npm run test:e2e -- --grep 'full operator|incident inbox|investigators|workspace screens desktop'
+          npm run test:e2e -- --grep 'workspace screens (tablet|mobile)|keyboard search'
       - name: Build Docker image
         run: docker build -t logpulse:ci .
+      - name: Scan the built release image
+        run: |
+          mkdir -p "$RUNNER_TEMP/image-scan"
+          docker image save logpulse:ci -o "$RUNNER_TEMP/image-scan/logpulse.tar"
+          docker run --rm -v "$RUNNER_TEMP/image-scan:/scan:ro" aquasec/trivy:0.69.3 image \
+            --input /scan/logpulse.tar --scanners vuln --severity HIGH,CRITICAL --exit-code 1
+
+  credentials:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Scan tracked history for credentials
+        run: docker run --rm --network none -v "$PWD:/src:ro" zricethezav/gitleaks:v8.24.3 git --redact --no-banner --gitleaks-ignore-path /src/.gitleaksignore /src
+
+  authentic-loghub:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+      - run: npm ci
+      - name: Restore checksum-pinned LogHub sample files
+        uses: actions/cache@v4
+        with:
+          path: data/loghub/*.log
+          key: loghub-v1-${{ hashFiles('data/loghub/manifest.json') }}
+      - name: Acquire and verify authentic benchmarks
+        run: |
+          node scripts/fetch-loghub.mjs --fetch
+          node scripts/fetch-loghub.mjs --verify
+      - name: Run authentic LogHub regressions
+        run: npm test -- src/lib/engine/__tests__/loghub-authentic.test.ts

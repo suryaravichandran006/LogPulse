@@ -8,3 +8,6 @@ node_modules
 playwright-report
 test-results
 *.tsbuildinfo
+
+.logpulse-e2e-data
+screenshots

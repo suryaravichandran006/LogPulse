@@ -1,0 +1,8 @@
+# Reviewed historical fingerprints only: metric identifiers and synthetic redaction fixtures.
+13a0a9ca4b0e52258accc1af2c999aa747f5490e:src/lib/engine/scenarios.ts:jwt:395
+13a0a9ca4b0e52258accc1af2c999aa747f5490e:src/lib/server/__tests__/api-security.test.ts:generic-api-key:123
+13a0a9ca4b0e52258accc1af2c999aa747f5490e:src/lib/server/__tests__/api-security.test.ts:generic-api-key:124
+13a0a9ca4b0e52258accc1af2c999aa747f5490e:tests/e2e/app.spec.ts:generic-api-key:65
+6880140ec87c46bb406b2fa1840619a3f122af91:src/lib/engine/detect.ts:generic-api-key:41
+6880140ec87c46bb406b2fa1840619a3f122af91:src/lib/engine/detect.ts:generic-api-key:56
+6880140ec87c46bb406b2fa1840619a3f122af91:src/lib/server/__tests__/api-security.test.ts:generic-api-key:289
