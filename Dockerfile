@@ -10,30 +10,31 @@ COPY . .
 ENV NEXT_TELEMETRY_DISABLED=1
 ENV NEXT_OUTPUT_STANDALONE=true
 ENV LOGPULSE_STORAGE_MODE=local
-RUN npm run build
+RUN npm run build:monitor && npm run build
 
-FROM node:22-alpine AS runner
+# Install only Node's runtime libraries and trusted roots. Keep apk metadata for scanners.
+FROM node:22-alpine AS runtime-files
+RUN mkdir -p /runtime/etc/apk /runtime/usr/local/bin /runtime/app/.logpulse-data /runtime/tmp \
+    && cp -r /etc/apk/keys /etc/apk/repositories /runtime/etc/apk/ \
+    && apk --root /runtime --initdb --no-cache --no-scripts add libstdc++ ca-certificates-bundle \
+    && cp -L /etc/os-release /etc/alpine-release /runtime/etc/ \
+    && cp /usr/local/bin/node /runtime/usr/local/bin/ \
+    && chmod 1777 /runtime/tmp && chown 1001:1001 /runtime/app/.logpulse-data \
+    && test ! -e /runtime/bin/busybox
+
+FROM scratch AS runner
+COPY --from=runtime-files /runtime/ /
 WORKDIR /app
-ENV NODE_ENV=production
-ENV NEXT_TELEMETRY_DISABLED=1
-ENV PORT=3000
-ENV HOSTNAME=0.0.0.0
+ENV PATH=/usr/local/bin NODE_ENV=production NEXT_TELEMETRY_DISABLED=1 PORT=3000 HOSTNAME=0.0.0.0
+COPY --from=builder /app/build/monitor.cjs ./build/monitor.cjs
+COPY --from=builder /app/.next/standalone ./
+COPY --from=builder /app/.next/static ./.next/static
+COPY --from=builder /app/drizzle ./drizzle
+COPY --from=builder /app/data ./data
+COPY --from=builder /app/scripts ./scripts
 
-# The standalone runner starts with Node directly; only the build stages need npm.
-RUN apk upgrade --no-cache \
-    && rm -rf /usr/local/lib/node_modules/npm \
-    && rm -f /usr/local/bin/npm /usr/local/bin/npx \
-    && addgroup --system --gid 1001 nodejs \
-    && adduser --system --uid 1001 nextjs
-
-COPY --from=builder --chown=nextjs:nodejs /app/.next/standalone ./
-COPY --from=builder --chown=nextjs:nodejs /app/.next/static ./.next/static
-COPY --from=builder --chown=nextjs:nodejs /app/drizzle ./drizzle
-COPY --from=builder --chown=nextjs:nodejs /app/data ./data
-COPY --from=builder --chown=nextjs:nodejs /app/scripts ./scripts
-RUN mkdir -p /app/.logpulse-data && chown nextjs:nodejs /app/.logpulse-data
-
-USER nextjs
+USER 1001:1001
+RUN ["node", "-e", "require('pg'); require('next')"]
 EXPOSE 3000
 STOPSIGNAL SIGTERM
 

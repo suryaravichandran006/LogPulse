@@ -47,7 +47,7 @@ export LOGPULSE_SECURE_COOKIE="false" # set to true when terminated by TLS rever
 docker compose up -d --build
 ```
 
-The compose stack starts PostgreSQL 16 (`drizzle/0000_init.sql` mounted into `/docker-entrypoint-initdb.d`), waits for `pg_isready`, launches the non-root Next.js standalone runner (`nextjs:1001`) with `no-new-privileges:true` and `cap_drop: ALL`, and monitors `/api/health`.
+The compose stack starts PostgreSQL 16 (`drizzle/` mounted into `/docker-entrypoint-initdb.d`), waits for `pg_isready`, launches the non-root Next.js standalone runner (`1001:1001`) with `no-new-privileges:true` and `cap_drop: ALL`, and monitors `/api/health`.
 
 ## Standalone Node / Kubernetes Deployment
 

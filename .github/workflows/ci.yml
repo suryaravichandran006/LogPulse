@@ -56,6 +56,12 @@ jobs:
         env:
           LOGPULSE_STORAGE_MODE: local
         run: npm run build
+      - name: Test continuous monitoring, recovery and signed delivery
+        env:
+          LOGPULSE_TELEMETRY_TEST_DATABASE_URL: postgresql://logpulse:ci-postgres-password@localhost:5432/logpulse
+        run: |
+          npm run build:monitor
+          node scripts/test-monitor.mjs
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
       - name: Run Playwright E2E suite (offline fixtures)

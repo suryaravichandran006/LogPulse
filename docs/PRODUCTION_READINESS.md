@@ -1,4 +1,8 @@
-# Production readiness: first implementation checkpoint
+# Production readiness
+
+**Phase 1 local update — release blocked.** [Monitoring](TELEMETRY_INGRESS.md) now connects PostgreSQL ingress to a per-service worker and signed webhook outbox. Local engine tests exercised detection and simulated delivery. The PostgreSQL and HTTP restart test, hosted CI and a fresh image scan still require execution. The findings below describe the earlier checkpoint at `5d77420`.
+
+## First implementation checkpoint
 
 **Release decision:** no-go for customer workloads. The core product still runs as a historical/file-driven analysis app. Structured live log ingress is an opt-in PostgreSQL acceptance surface, not a complete monitoring system. No production deployment, live alert destination, paid pilot or certification is claimed.
 

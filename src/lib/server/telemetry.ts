@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { METRIC_NAMES } from "@/lib/engine/types";
 import type { Pool } from "pg";
 import { compileRedactor } from "@/lib/engine/redact";
 import type { RedactionOptions } from "@/lib/engine/redact";
@@ -6,7 +7,7 @@ import type { RedactionOptions } from "@/lib/engine/redact";
 export const MAX_TELEMETRY_BYTES = 256 * 1024;
 const MAX_EVENTS = 200;
 const MAX_BATCHES_PER_MINUTE = 60;
-const MAX_RETAINED_BATCHES = 1000;
+const MAX_PENDING_BATCHES = 1000;
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 export const SERVICE = /^[a-z0-9][a-z0-9._-]{0,79}$/;
 const SEVERITIES = new Set(["debug", "info", "warn", "error", "fatal"]);
@@ -60,7 +61,12 @@ export function normalizeBatch(input: unknown) {
   if (typeof batchId !== "string" || !UUID.test(batchId) || !Array.isArray(events) ||
       events.length < 1 || events.length > MAX_EVENTS) throw new TelemetryError(400, "invalid_batch");
   const normalized = events.map((event) => {
-    const { timestamp, severity, message } = telemetryObject(event, ["timestamp", "severity", "message"]);
+    const { timestamp, severity, message, traceId, metrics } = telemetryObject(event, ["timestamp", "severity", "message", "traceId", "metrics"]);
+    if (traceId !== undefined && (typeof traceId !== "string" || !/^(?!0{32})[a-f0-9]{32}$/i.test(traceId)))
+      throw new TelemetryError(400, "invalid_trace");
+    const values = metrics === undefined ? undefined : telemetryObject(metrics, [...METRIC_NAMES]);
+    if (values && !Object.values(values).every(v => typeof v === "number" && Number.isFinite(v) && Math.abs(v) <= 1e15))
+      throw new TelemetryError(400, "invalid_metric");
     if (typeof timestamp !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(timestamp) ||
         typeof severity !== "string" || !SEVERITIES.has(severity) ||
         typeof message !== "string" || !message.trim() || message.length > 4096 || message.includes("\u0000")) {
@@ -69,8 +75,8 @@ export function normalizeBatch(input: unknown) {
     const date = new Date(timestamp);
     const ms = timestamp.includes(".") ? timestamp.replace(/\.(\d{1,3})Z$/, (_, match) => "." + match.padEnd(3, "0") + "Z") : timestamp.replace("Z", ".000Z");
     if (!Number.isFinite(date.valueOf()) || date.toISOString() !== ms ||
-        date.valueOf() > Date.now() + 300_000) throw new TelemetryError(400, "invalid_event_timestamp");
-    return { timestamp: date.toISOString(), severity, message };
+        date.getUTCFullYear() < 1990 || date.valueOf() > Date.now() + 300_000) throw new TelemetryError(400, "invalid_event_timestamp");
+    return { timestamp: date.toISOString(), severity, message, ...(traceId ? { traceId } : {}), ...(values ? { metrics: values } : {}) };
   });
   return { batchId: batchId.toLowerCase(), events: normalized };
 }
@@ -119,7 +125,7 @@ export async function enqueueTelemetry(pool: Pool, tokenHash: string, batch: Ret
       return { batchId: batch.batchId, accepted: events.length, duplicate: true };
     }
     const { rows: [limit] } = await client.query<{ full: boolean }>(
-      "SELECT COUNT(*) >= $2 AS full FROM telemetry_batches WHERE org_id=$1 AND expires_at > now()", [key.org_id, MAX_RETAINED_BATCHES],
+      "SELECT COUNT(*) >= $2 AS full FROM telemetry_batches WHERE org_id=$1 AND state='queued' AND expires_at > now()", [key.org_id, MAX_PENDING_BATCHES],
     );
     if (limit.full) {
       await client.query("COMMIT");
@@ -130,7 +136,7 @@ export async function enqueueTelemetry(pool: Pool, tokenHash: string, batch: Ret
       `INSERT INTO telemetry_batches(org_id, service, batch_id, body_hash, events, expires_at)
        VALUES ($1,$2,$3,$4,$5::jsonb,now()+make_interval(days => $6))
        ON CONFLICT (org_id, service, batch_id) DO UPDATE SET
-       body_hash=EXCLUDED.body_hash, events=EXCLUDED.events, expires_at=EXCLUDED.expires_at, accepted_at=now()`,
+       body_hash=EXCLUDED.body_hash, events=EXCLUDED.events, expires_at=EXCLUDED.expires_at, accepted_at=now(), state='queued', attempts=0, due_at=now()`,
       [...scope, hash, json, Math.max(1, Math.min(90, org.retention_days))],
     );
     await client.query("COMMIT");

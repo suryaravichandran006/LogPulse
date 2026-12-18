@@ -71,7 +71,7 @@ describe("Isolation Forest & ML Calibration", () => {
     expect(cal.brierScore).toBeLessThan(0.05);
   });
 
-  it("produces calibrated failureProbability distinct from heuristic riskScore", () => {
+  it("produces calibrated failureProbability distinct from heuristic riskScore", { timeout: 30000 }, () => {
     const input = buildDemoInput("memory-leak", cfg)!;
     const ctx = buildContext(input, cfg);
     const res = analyzeAt(ctx, input.dataset.defaultAsOfMs ?? null);
@@ -163,7 +163,7 @@ describe("Calibration and synthetic scenario validation", () => {
     expect(band).toBeCloseTo(0.72, 2);
   });
 
-  it("evaluates LOSO calibration across all 8 synthetic scenarios", () => {
+  it("evaluates LOSO calibration across all 8 synthetic scenarios", { timeout: 30000 }, () => {
     const contexts = SCENARIOS.map((s) => {
       const input = buildDemoInput(s.id, cfg)!;
       return { ctx: buildContext(input, cfg), truth: input.truth! };

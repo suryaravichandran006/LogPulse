@@ -7,7 +7,7 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-logpulse}
     volumes:
       - pgdata:/var/lib/postgresql/data
-      - ./drizzle/0000_init.sql:/docker-entrypoint-initdb.d/0000_init.sql:ro
+      - ./drizzle:/docker-entrypoint-initdb.d:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-logpulse} -d ${POSTGRES_DB:-logpulse}"]
       interval: 5s
@@ -29,6 +29,7 @@ services:
     environment:
       NODE_ENV: production
       DATABASE_URL: postgresql://${POSTGRES_USER:-logpulse}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-logpulse}
+      LOGPULSE_TELEMETRY_ENABLED: ${LOGPULSE_TELEMETRY_ENABLED:-false}
       LOGPULSE_STORAGE_MODE: postgres
       LOGPULSE_AUTH_MODE: enforced
       LOGPULSE_SESSION_SECRET: ${LOGPULSE_SESSION_SECRET:?Set a strong 32+ char LOGPULSE_SESSION_SECRET}
@@ -54,6 +55,25 @@ services:
       - no-new-privileges:true
     cap_drop:
       - ALL
+    restart: unless-stopped
+
+  monitor:
+    profiles: ["monitor"]
+    build: .
+    command: ["node", "build/monitor.cjs"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-logpulse}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-logpulse}
+      LOGPULSE_MONITOR_ORG: ${LOGPULSE_MONITOR_ORG:-}
+      LOGPULSE_ALERT_URL: ${LOGPULSE_ALERT_URL:-}
+      LOGPULSE_ALERT_SECRET: ${LOGPULSE_ALERT_SECRET:-}
+    healthcheck:
+      disable: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
     restart: unless-stopped
 
 volumes:

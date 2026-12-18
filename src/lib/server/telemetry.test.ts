@@ -29,6 +29,7 @@ it.runIf(Boolean(process.env.LOGPULSE_TELEMETRY_TEST_DATABASE_URL))("persists re
   try {
     await pool.query(readFileSync("drizzle/0000_init.sql", "utf8"));
     await pool.query(readFileSync("drizzle/0001_telemetry_ingress.sql", "utf8"));
+    await pool.query(readFileSync("drizzle/0002_monitor.sql", "utf8"));
     await pool.query("INSERT INTO organizations(id,name,slug) VALUES ($1,$1,$1),($2,$2,$2)", [a, b]);
     await pool.query("INSERT INTO telemetry_credentials(id,org_id,service,token_hash,expires_at) VALUES ($1,$2,'api',$3,now() + interval '1 day'),($4,$5,'api',$6,now() + interval '1 day')",
       [randomUUID(), a, keyA, randomUUID(), b, keyB]);

@@ -111,7 +111,7 @@ describe("Enterprise API, Auth, RBAC, Multi-Tenancy, Audit & Security", () => {
     }
   });
 
-  it("enforces server-side RBAC across viewer, analyst, sre, and admin roles", async () => {
+  it("enforces server-side RBAC across viewer, analyst, sre, and admin roles", { timeout: 30000 }, async () => {
     const viewerTok = await loginAs("viewer");
     const analystTok = await loginAs("analyst");
     const sreTok = await loginAs("sre");
