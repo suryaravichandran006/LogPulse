@@ -57,4 +57,4 @@ NEXT_OUTPUT_STANDALONE=true LOGPULSE_STORAGE_MODE=local npm run build
 NODE_ENV=production LOGPULSE_STORAGE_MODE=postgres DATABASE_URL=... LOGPULSE_SESSION_SECRET=... node .next/standalone/server.js
 ```
 
-Note: Kubernetes/load-balancer readiness probes should target `GET /api/health` (`HTTP 200` when Postgres is reachable, `HTTP 503` otherwise). On `SIGTERM`, `src/instrumentation.ts` drains active PostgreSQL pool connections cleanly within 4 seconds.
+Use `GET /api/live` for Kubernetes liveness (process responds, independent of the database) and `GET /api/ready` for readiness (database health within a two-second response deadline; HTTP 503 otherwise). `GET /api/health` remains available for existing clients. On `SIGTERM`, `src/instrumentation.ts` drains active PostgreSQL pool connections cleanly within 4 seconds.

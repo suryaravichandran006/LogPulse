@@ -1,11 +1,12 @@
 import fs from "node:fs";
+import { randomBytes } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
 import { NextRequest } from "next/server";
 import { beforeAll, afterAll, describe, expect, it, vi } from "vitest";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { LocalJsonStore } from "@/db/local-store";
-import { getStore, isDemoSeedingAllowed, resetStoreForTests } from "@/db/provider";
+import { getStore, hashPassword, isDemoSeedingAllowed, resetStoreForTests } from "@/db/provider";
 import {
   isDemoAuthEnabled, resetOidcJwksCacheForTests, sessionSecret, verifyOidcIdToken,
 } from "@/lib/server/auth";
@@ -80,13 +81,34 @@ describe("Enterprise API, Auth, RBAC, Multi-Tenancy, Audit & Security", () => {
   });
 
   it("authenticates with valid password and rejects invalid password", async () => {
-    const bad = await callApi("auth/login", { method: "POST", body: { email: "admin@logpulse.local", password: "wrong" } });
+    const store = await getStore();
+    const email = "password-test@logpulse.local";
+    const password = randomBytes(24).toString("base64url");
+    await store.upsertUser({
+      id: "fixture-password-login", orgId: "org-default", email, name: "Password fixture",
+      role: "viewer", passwordHash: hashPassword(password), oidcSub: null, active: true,
+    });
+    const bad = await callApi("auth/login", { method: "POST", body: { email, password: "wrong" } });
     expect(bad.status).toBe(401);
 
-    const ok = await callApi("auth/login", { method: "POST", body: { email: "admin@logpulse.local", password: "LogPulse!Admin2026" } });
+    const ok = await callApi("auth/login", { method: "POST", body: { email, password } });
     expect(ok.status).toBe(200);
     expect(typeof ok.json!.token).toBe("string");
     expect(ok.res.headers.get("set-cookie")).toContain("lp_session=");
+  });
+
+  it("does not accept passwords for seeded demo accounts", async () => {
+    const store = await getStore();
+    const demo = (await store.getUserByEmail("admin@logpulse.local"))!;
+    expect(demo.passwordHash).toBeNull();
+    const password = randomBytes(24).toString("base64url");
+    await store.upsertUser({ ...demo, passwordHash: hashPassword(password) });
+    try {
+      const result = await callApi("auth/login", { method: "POST", body: { email: demo.email, password } });
+      expect(result.status).toBe(401);
+    } finally {
+      await store.upsertUser(demo);
+    }
   });
 
   it("enforces server-side RBAC across viewer, analyst, sre, and admin roles", async () => {

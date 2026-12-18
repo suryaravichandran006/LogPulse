@@ -27,12 +27,12 @@ const g = globalThis as typeof globalThis & {
   __lpSeeded?: boolean;
 };
 
-export const DEMO_USERS: { id: string; orgId: string; email: string; name: string; role: UserRole; password: string }[] = [
-  { id: "usr-admin", orgId: "org-default", email: "admin@logpulse.local", name: "Alex Rivera (Admin)", role: "admin", password: "LogPulse!Admin2026" },
-  { id: "usr-sre", orgId: "org-default", email: "sre@logpulse.local", name: "Priya Nair (SRE)", role: "sre", password: "LogPulse!Sre2026" },
-  { id: "usr-analyst", orgId: "org-default", email: "analyst@logpulse.local", name: "Marcus Chen (Analyst)", role: "analyst", password: "LogPulse!Analyst2026" },
-  { id: "usr-viewer", orgId: "org-default", email: "viewer@logpulse.local", name: "Jordan Lee (Viewer)", role: "viewer", password: "LogPulse!Viewer2026" },
-  { id: "usr-sandbox-admin", orgId: "org-sandbox", email: "sandbox@logpulse.local", name: "Sandbox Org Admin", role: "admin", password: "LogPulse!Sandbox2026" },
+export const DEMO_USERS: { id: string; orgId: string; email: string; name: string; role: UserRole }[] = [
+  { id: "usr-admin", orgId: "org-default", email: "admin@logpulse.local", name: "Alex Rivera (Admin)", role: "admin" },
+  { id: "usr-sre", orgId: "org-default", email: "sre@logpulse.local", name: "Priya Nair (SRE)", role: "sre" },
+  { id: "usr-analyst", orgId: "org-default", email: "analyst@logpulse.local", name: "Marcus Chen (Analyst)", role: "analyst" },
+  { id: "usr-viewer", orgId: "org-default", email: "viewer@logpulse.local", name: "Jordan Lee (Viewer)", role: "viewer" },
+  { id: "usr-sandbox-admin", orgId: "org-sandbox", email: "sandbox@logpulse.local", name: "Sandbox Org Admin", role: "admin" },
 ];
 
 export function isDemoSeedingAllowed(): boolean {
@@ -62,7 +62,7 @@ async function seedIfEmpty(store: PersistenceStore) {
           email: u.email,
           name: u.name,
           role: u.role,
-          passwordHash: hashPassword(u.password),
+          passwordHash: null,
           oidcSub: null,
           active: true,
         });

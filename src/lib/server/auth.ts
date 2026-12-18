@@ -4,7 +4,7 @@
 import crypto from "node:crypto";
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import type { NextRequest } from "next/server";
-import { getStore, verifyPassword } from "@/db/provider";
+import { DEMO_USERS, getStore, verifyPassword } from "@/db/provider";
 import type { PersistenceStore, SessionRecord, UserRecord, UserRole } from "@/db/store";
 
 export type Permission =
@@ -121,6 +121,8 @@ export function sessionSecret(): string {
   }
   return g.__lpDevSecret;
 }
+
+const demoUserIds = new Set(DEMO_USERS.map(({ id }) => id));
 
 export function isDemoAuthEnabled(): boolean {
   if (process.env.NODE_ENV === "production") return false;
@@ -261,7 +263,7 @@ export async function authenticateRequest(req: NextRequest): Promise<AuthContext
   }
 
   const user = await store.getUserById(sess.userId);
-  if (!user || !user.active) {
+  if (!user || !user.active || (!isDemoAuthEnabled() && demoUserIds.has(user.id))) {
     await store.deleteSession(sess.id);
     return null;
   }
@@ -281,6 +283,7 @@ export async function authenticateRequest(req: NextRequest): Promise<AuthContext
 export async function authenticateCredentials(email: string, password: string): Promise<UserRecord | null> {
   const store = await getStore();
   const user = await store.getUserByEmail(email.trim());
+  if (user && demoUserIds.has(user.id)) return null;
   if (!user || !user.active || !verifyPassword(password, user.passwordHash)) return null;
   return user;
 }

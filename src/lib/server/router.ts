@@ -317,21 +317,8 @@ async function handle(req: NextRequest, params: { path: string[] }) {
   const m = req.method;
   const ip = clientIp(req);
 
-  // Distributed rate limiting
-  const bucket = a === "auth" ? "auth" : a === "datasets" && m === "POST" ? "upload" : a === "advisor" ? "advisor" : "api";
-  const maxReq = bucket === "auth" ? 30 : bucket === "upload" ? 20 : bucket === "advisor" ? 60 : undefined;
-  const rl = await checkRateLimit(`${ip}|${bucket}`, maxReq);
-  if (!rl.allowed) {
-    incCounter("rateLimitRejected");
-    return fail(429, "rate_limit_exceeded", `Rate limit exceeded. Retry in ${rl.retryAfterSec}s.`, {
-      "Retry-After": String(rl.retryAfterSec),
-      "X-RateLimit-Limit": String(rl.limit),
-      "X-RateLimit-Remaining": "0",
-    });
-  }
-
   // Health (public)
-  if (a === "health" && m === "GET") {
+  if (a === "health" && params.path.length === 1 && m === "GET") {
     const store = await getStore();
     const health = await store.healthCheck();
     const llm = getLlmConfig();
@@ -348,6 +335,24 @@ async function handle(req: NextRequest, params: { path: string[] }) {
       },
       health.ok ? 200 : 503,
     );
+  }
+
+  // Distributed rate limiting
+  const bucket = a === "auth" ? "auth" : a === "datasets" && m === "POST" ? "upload" : a === "advisor" ? "advisor" : "api";
+  const maxReq = bucket === "auth" ? 30 : bucket === "upload" ? 20 : bucket === "advisor" ? 60 : undefined;
+  const rl = await checkRateLimit(`${ip}|${bucket}`, maxReq);
+  if (rl.unavailable) {
+    return fail(503, "rate_limiter_unavailable", "Request admission is temporarily unavailable.", {
+      "Retry-After": String(rl.retryAfterSec),
+    });
+  }
+  if (!rl.allowed) {
+    incCounter("rateLimitRejected");
+    return fail(429, "rate_limit_exceeded", `Rate limit exceeded. Retry in ${rl.retryAfterSec}s.`, {
+      "Retry-After": String(rl.retryAfterSec),
+      "X-RateLimit-Limit": String(rl.limit),
+      "X-RateLimit-Remaining": "0",
+    });
   }
 
   // Authentication & OIDC routes
