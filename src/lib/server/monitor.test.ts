@@ -44,7 +44,7 @@ it("bounds high-volume history and keeps the baseline, newest time and expiry", 
 });
 
 it("rejects malformed OTLP envelopes, invalid trace ids and unrecognized metrics", () => {
-  expect(() => otlpLogs({resourceLogs: [null]})).toThrow("invalid_otlp_logs");
+  expect(() => otlpLogs({resourceLogs: [null]})).toThrow("invalid_otlp");
   const batch = otlpLogs(logs(Date.now()-600000, 1, false));
   const event = batch.events[0];
   expect(() => normalizeBatch({...batch,events:[{...event,traceId:"0".repeat(32)}]})).toThrow("invalid_trace");
@@ -84,4 +84,45 @@ it("maps Pino and Winston with stable retry identity and discards unrelated fiel
     {timestamp: new Date(now).toISOString(), severity:"warn", message:"retry"},
   ]);
   expect(() => shipperLogs({time: now, level: 99, msg:"bad"})).toThrow();
+});
+
+it("correlates failing spans across services and ranks the deepest failure", {timeout:30000}, () => {
+  const start = Math.floor(Date.now()/60000)*60000 - 120*60000;
+  const expiry = Date.now() + 60000;
+  const normal = otlpLogs(logs(start,19,false)).events;
+  const make = (child: boolean) => otlpLogs(logs(start+95*60000,4,true)).events.map((e,i) => ({
+    ...e, traceId: (i+1).toString(16).padStart(32,"0"),
+    spanId: (child ? "b" : "a").repeat(16), parentSpanId: child ? "a".repeat(16) : undefined,
+  }));
+  const db = analyzeStream("db", [], [...normal,...make(true)], expiry);
+  const app = analyzeStream("checkout", [], [...normal,...make(false)], expiry, undefined,
+    [{service:"db",history:db.samples}]);
+  expect(app.summary.topology.edges).toContainEqual(expect.objectContaining({from:"checkout",to:"db",support:40}));
+  const result = app.incidents[0];
+  expect(result.incident.affectedServices.sort()).toEqual(["checkout","db"]);
+  expect(result.incident.hypotheses[0].service).toBe("db");
+  expect(result.traceEvidence[0].summary).toContain("40 of 40");
+  expect(app.samples).toHaveLength(230);
+});
+
+it("handles mixed OTLP metrics, converts units and bounds gzip expansion", async () => {
+  const { readOtlp } = await import("./otlp");
+  const { gzipSync } = await import("node:zlib");
+  const timeUnixNano = String(Date.now()) + "000000";
+  const metrics = [
+    { name:"http.server.request.duration", unit:"s", histogram:{dataPoints:[{timeUnixNano,sum:0.5,count:"2"}]} },
+    { name:"process.cpu.utilization", unit:"1", gauge:{dataPoints:[{timeUnixNano,asDouble:0.3}]} },
+    { name:"unknown", sum:{dataPoints:[{timeUnixNano,asInt:"4"}]} },
+  ];
+  const request = (body:string) => new Request("http://localhost/api/v1/metrics", {
+    method:"POST", headers:{"Content-Type":"application/json","Content-Encoding":"gzip"},
+    body:new Uint8Array(gzipSync(body)),
+  });
+  const input = {resourceMetrics:[{scopeMetrics:[{metrics}]}]};
+  const result = await readOtlp(request(JSON.stringify(input)), "metrics");
+  expect(result.batch.events.map(e => e.metrics)).toEqual([{response_time:250},{cpu_usage:30}]);
+  expect((await result.response.json()).partialSuccess.rejectedDataPoints).toBe("1");
+  await expect(readOtlp(request(" ".repeat(300000)), "metrics")).rejects.toMatchObject({status:413});
+  await expect(readOtlp(new Request("http://localhost",{method:"POST",headers:{"content-type":"application/x-protobuf"},
+    body:Uint8Array.of(255)}),"traces")).rejects.toMatchObject({status:400});
 });

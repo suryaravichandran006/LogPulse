@@ -62,6 +62,17 @@ jobs:
         run: |
           npm run build:monitor
           node scripts/test-monitor.mjs
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Check independent OTLP SDK, load, scoped backpressure and database restore
+        env:
+          LOGPULSE_TELEMETRY_TEST_DATABASE_URL: postgresql://logpulse:ci-postgres-password@localhost:5432/logpulse
+          PG_SERVICE: ${{ job.services.postgres.id }}
+        run: |
+          python3 -m pip install opentelemetry-exporter-otlp-proto-http==1.41.1
+          node scripts/test-monitor.mjs --sdk --restore
+          node scripts/test-load.mjs
       - name: Install Playwright Chromium
         run: npx playwright install --with-deps chromium
       - name: Run Playwright E2E suite (offline fixtures)
@@ -70,8 +81,22 @@ jobs:
         run: |
           npm run test:e2e -- --grep 'full operator|incident inbox|investigators|workspace screens desktop'
           npm run test:e2e -- --grep 'workspace screens (tablet|mobile)|keyboard search'
+
+  release-image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
       - name: Build Docker image
         run: docker build -t logpulse:ci .
+      - name: Check release runtime and package inventory
+        run: |
+          docker run --rm logpulse:ci node -e "
+            const fs = require('node:fs');
+            require('pg'); require('next');
+            if (!process.getuid() || !fs.existsSync('/etc/alpine-release') ||
+                !fs.existsSync('/lib/apk/db/installed') || fs.existsSync('/bin/busybox')) process.exit(1);
+            require('node:child_process').execFileSync(process.execPath, ['--check','build/monitor.cjs']);
+          "
       - name: Scan the built release image
         run: |
           mkdir -p "$RUNNER_TEMP/image-scan"

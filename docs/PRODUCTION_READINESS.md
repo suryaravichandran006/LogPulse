@@ -1,6 +1,12 @@
 # Production readiness
 
-**Phase 1 local update — release blocked.** [Monitoring](TELEMETRY_INGRESS.md) now connects PostgreSQL ingress to a per-service worker and signed webhook outbox. Local engine tests exercised detection and simulated delivery. The PostgreSQL and HTTP restart test, hosted CI and a fresh image scan still require execution. The findings below describe the earlier checkpoint at `5d77420`.
+**Phase 1 on local main, based on `3a1f562` — release blocked.** [Monitoring](TELEMETRY_INGRESS.md) now correlates service checkpoints using shared traces. A Python SDK test sent 380 logs, 80 spans and a gauge over gzip protobuf. A signed loopback webhook identified both services and the database hypothesis. The separate recovery test passed after a 503, forced worker exit and restart. Tests used PGlite, which multiplexes clients over a single PostgreSQL engine. A transient SQLSTATE 26000 during multiplexed operation disappeared with one worker connection.
+
+Four concurrent HTTP senders committed 24,000 events in 60 seconds across two tenants and two services per tenant, with 26.7 ms p95 response time per 100-event batch. Scoped backlog rejection passed. An embedded snapshot restored both checkpoints and a queued incident. Native PostgreSQL concurrency, logical restore, production throughput, browser automation, release image scanning and hosted CI remain unverified for these changes.
+
+The HDFS evaluation excludes calibration labels crossing split boundaries. A separate supervised template and transition experiment assigned blocks chronologically and excluded one crossing event. The exploratory test partition had 893 blocks, 27 positives, zero true positives and 21 false positives. The sample contains only 1,994 distinct blocks in 2,000 events, providing very little sequence context. The experiment remains outside the alert path. The original hybrid detector missed all nine positive windows. Further evaluation needs dense block histories and an untouched holdout.
+
+The findings below describe the earlier checkpoint at `5d77420`.
 
 ## First implementation checkpoint
 

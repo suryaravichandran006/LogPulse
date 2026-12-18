@@ -7,7 +7,9 @@ async function main() {
   const { DATABASE_URL, LOGPULSE_MONITOR_ORG: org, LOGPULSE_ALERT_URL, LOGPULSE_ALERT_SECRET } = process.env;
   if (!DATABASE_URL || !org) throw new Error("missing_configuration");
   const destination = alertDestination(LOGPULSE_ALERT_URL ?? "", LOGPULSE_ALERT_SECRET ?? "");
-  const pool = new Pool({ connectionString: DATABASE_URL, max: 4, connectionTimeoutMillis: 5000 });
+  const max = Number(process.env.LOGPULSE_MONITOR_CONNECTIONS ?? 4);
+  if (!Number.isInteger(max) || max < 1 || max > 4) throw new Error("invalid_monitor_pool");
+  const pool = new Pool({ connectionString: DATABASE_URL, max, connectionTimeoutMillis: 5000 });
   pool.on("error", () => console.error("monitor_connection_error"));
   let stopping = false;
   for (const signal of ["SIGTERM", "SIGINT"]) process.once(signal, () => { stopping = true; });
@@ -15,8 +17,8 @@ async function main() {
     while (!stopping) {
       try {
         if (!await task()) await sleep(1000);
-      } catch {
-        console.error("monitor_storage_error");
+      } catch (error) {
+        console.error("monitor_storage_error", (error as NodeJS.ErrnoException).code ?? "unknown");
         await sleep(5000);
       }
     }

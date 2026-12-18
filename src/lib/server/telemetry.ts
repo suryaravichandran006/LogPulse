@@ -25,6 +25,12 @@ export async function telemetryBody(req: Request, max = MAX_TELEMETRY_BYTES): Pr
       ![null, "identity"].includes(req.headers.get("content-encoding"))) {
     throw new TelemetryError(415, "expected_uncompressed_json");
   }
+  const bytes = await telemetryBytes(req, max);
+  try { return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)); }
+  catch { throw new TelemetryError(400, "invalid_json"); }
+}
+
+export async function telemetryBytes(req: Request, max = MAX_TELEMETRY_BYTES) {
   if (Number(req.headers.get("content-length")) > max) throw new TelemetryError(413, "body_too_large");
   if (!req.body) throw new TelemetryError(400, "invalid_json");
   const reader = req.body.getReader();
@@ -41,7 +47,7 @@ export async function telemetryBody(req: Request, max = MAX_TELEMETRY_BYTES): Pr
       }
       chunks.push(value);
     }
-    return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
+    return Buffer.concat(chunks);
   } catch (error) {
     if (error instanceof TelemetryError) throw error;
     throw new TelemetryError(400, "invalid_json");
@@ -61,7 +67,16 @@ export function normalizeBatch(input: unknown) {
   if (typeof batchId !== "string" || !UUID.test(batchId) || !Array.isArray(events) ||
       events.length < 1 || events.length > MAX_EVENTS) throw new TelemetryError(400, "invalid_batch");
   const normalized = events.map((event) => {
-    const { timestamp, severity, message, traceId, metrics } = telemetryObject(event, ["timestamp", "severity", "message", "traceId", "metrics"]);
+    const { timestamp, severity, message, traceId, metrics, spanId, parentSpanId, durationMs, signal } = telemetryObject(event,
+      ["timestamp", "severity", "message", "traceId", "metrics", "spanId", "parentSpanId", "durationMs", "signal"]);
+    for (const span of [spanId, parentSpanId]) {
+      if (span !== undefined && (!traceId || typeof span !== "string" || !/^(?!0{16})[a-f0-9]{16}$/i.test(span)))
+        throw new TelemetryError(400, "invalid_span");
+    }
+    if ((parentSpanId && (!spanId || parentSpanId === spanId)) ||
+        (durationMs !== undefined && (typeof durationMs !== "number" || !Number.isFinite(durationMs) || durationMs < 0 || durationMs > 1e12)) ||
+        (signal !== undefined && signal !== "metric" && signal !== "span"))
+      throw new TelemetryError(400, "invalid_signal");
     if (traceId !== undefined && (typeof traceId !== "string" || !/^(?!0{32})[a-f0-9]{32}$/i.test(traceId)))
       throw new TelemetryError(400, "invalid_trace");
     const values = metrics === undefined ? undefined : telemetryObject(metrics, [...METRIC_NAMES]);
@@ -76,7 +91,10 @@ export function normalizeBatch(input: unknown) {
     const ms = timestamp.includes(".") ? timestamp.replace(/\.(\d{1,3})Z$/, (_, match) => "." + match.padEnd(3, "0") + "Z") : timestamp.replace("Z", ".000Z");
     if (!Number.isFinite(date.valueOf()) || date.toISOString() !== ms ||
         date.getUTCFullYear() < 1990 || date.valueOf() > Date.now() + 300_000) throw new TelemetryError(400, "invalid_event_timestamp");
-    return { timestamp: date.toISOString(), severity, message, ...(traceId ? { traceId } : {}), ...(values ? { metrics: values } : {}) };
+    return { timestamp: date.toISOString(), severity, message, ...(traceId ? { traceId: traceId.toLowerCase() } : {}),
+      ...(typeof spanId === "string" ? { spanId: spanId.toLowerCase() } : {}),
+      ...(typeof parentSpanId === "string" ? { parentSpanId: parentSpanId.toLowerCase() } : {}),
+      ...(durationMs !== undefined ? { durationMs } : {}), ...(signal ? { signal } : {}), ...(values ? { metrics: values } : {}) };
   });
   return { batchId: batchId.toLowerCase(), events: normalized };
 }

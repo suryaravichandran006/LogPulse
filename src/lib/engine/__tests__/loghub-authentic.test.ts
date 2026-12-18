@@ -33,7 +33,7 @@ describe("Real-world LogHub Dataset Support (HDFS, BGL, OpenStack)", () => {
     expect(bad.has("blk_12345")).toBe(false);
   });
 
-  it("evaluates authentic HDFS, BGL, and OpenStack with chronological train/val/test split and honest calibration", () => {
+  it("evaluates authentic HDFS, BGL, and OpenStack with chronological train/val/test split and honest calibration", { timeout: 30000 }, () => {
     const hdfs = evaluateLogHubDataset("loghub-hdfs", cfg);
     const bgl = evaluateLogHubDataset("loghub-bgl", cfg);
     const openstack = evaluateLogHubDataset("loghub-openstack", cfg);
@@ -68,4 +68,23 @@ describe("Real-world LogHub Dataset Support (HDFS, BGL, OpenStack)", () => {
     expect(openstack.rootCauseAccuracy).toBe(1);
     expect(openstack.probabilityCalibration.calibrated).toBe(false);
   });
+});
+
+it("freezes HDFS detection before test labels are read and excludes recurring blocks", async () => {
+  const { blockDetector } = await import("../block-detector");
+  const pkg = buildLogHubBenchmark("loghub-hdfs");
+  const {events} = ingestText(pkg.rawLogText, { datasetId:"blocks",filename:"HDFS.log",redaction:cfg.redaction });
+  const train = events[1000].timestamp, test = events[1400].timestamp;
+  const seen = new Set(events.filter(e => e.timestamp < test).map(e => e.trace_id));
+  const flipped = new Set(pkg.blockLabels);
+  for (const e of events) if (e.trace_id && !seen.has(e.trace_id)) {
+    if (pkg.blockLabels!.has(e.trace_id)) flipped.delete(e.trace_id);
+    else flipped.add(e.trace_id);
+  }
+  const base = blockDetector(events, pkg.blockLabels!, train, test);
+  const other = blockDetector(events, flipped, train, test);
+  expect(other.hits).toEqual(base.hits);
+  expect(other.metrics.threshold).toBe(base.metrics.threshold);
+  expect(other.metrics.tp).toBe(base.metrics.fp);
+  expect(base.metrics.blocks.reduce((a,b) => a+b,0)).toBe(new Set(events.map(e=>e.trace_id).filter(Boolean)).size);
 });

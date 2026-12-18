@@ -10,8 +10,9 @@
  *    sufficient positive/negative examples (never fabricated).
  * 4. Head-to-head comparison: Hybrid (ML + Stat) vs Isolation Forest (ML) vs Statistical vs Static Thresholds.
  *
- * Ground-truth labels are NEVER passed to the ingestion or detection pipelines.
+ * Labels stay outside ingestion. The supervised block detector fits only on training blocks.
  */
+import { blockDetector } from "./block-detector";
 import fs from "node:fs";
 import path from "node:path";
 import type { AnalysisConfig } from "./types";
@@ -76,6 +77,7 @@ export const LOGHUB_DATASETS: LogHubMeta[] = [
 export interface LogHubBenchmarkPackage {
   meta: LogHubMeta;
   rawLogText: string;
+  blockLabels?: Set<string>;
   synthetic: boolean;
   dataSource: "authentic_loghub" | "synthetic_fallback";
   sourceDetail: string;
@@ -291,6 +293,7 @@ export function buildLogHubBenchmark(id: LogHubDatasetId): LogHubBenchmarkPackag
       const positiveRanges = extractHdfsGroundTruth(rawLogText, badBlocks);
       pkg = {
         meta,
+        blockLabels: badBlocks,
         rawLogText,
         synthetic: false,
         dataSource: "authentic_loghub",
@@ -381,6 +384,7 @@ export interface LogHubDatasetEval {
     testEndMs: number;
   };
   detectors: DetectorComparisonMetrics[];
+  blockDetection?: ReturnType<typeof blockDetector>["metrics"];
   rootCauseAccuracy: number | null;
   probabilityCalibration: {
     calibrated: boolean;
@@ -463,6 +467,8 @@ export function evaluateLogHubDataset(id: LogHubDatasetId, config: AnalysisConfi
   const isFutureFaultInHorizon = (_svc: string, endMs: number) =>
     pkg.positiveRanges.some((r) => r.endMs > endMs && r.startMs <= endMs + horizonMs);
 
+  // Purge horizon targets at both boundaries (endpoints are inclusive).
+  const embargo = Math.floor(horizonMs / store.windowMs) + 1;
   const trainSamples: LabeledWindowSample[] = buildSamplesFromStore(
     store,
     det,
@@ -470,7 +476,7 @@ export function evaluateLogHubDataset(id: LogHubDatasetId, config: AnalysisConfi
     evalCfg.forecastHorizonMinutes,
     isFutureFaultInHorizon,
     id,
-    { startW: baseW, endW: trainEndW },
+    { startW: baseW, endW: trainEndW - embargo },
   );
   const valSamples: LabeledWindowSample[] = buildSamplesFromStore(
     store,
@@ -479,7 +485,7 @@ export function evaluateLogHubDataset(id: LogHubDatasetId, config: AnalysisConfi
     evalCfg.forecastHorizonMinutes,
     isFutureFaultInHorizon,
     id,
-    { startW: trainEndW, endW: valEndW },
+    { startW: trainEndW, endW: valEndW - embargo },
   );
   const trainedModel = trainCalibratedFailureModelSplit(
     trainSamples,
@@ -498,6 +504,8 @@ export function evaluateLogHubDataset(id: LogHubDatasetId, config: AnalysisConfi
   let rcTotal = 0;
 
   const testStartMs = store.start + valEndW * store.windowMs;
+  const block = pkg.blockLabels ? blockDetector(ingested.events, pkg.blockLabels,
+    store.start + trainEndW * store.windowMs, testStartMs) : undefined;
   const testPositiveRange = pkg.positiveRanges.find((r) => r.endMs > testStartMs);
   const featCache: FeatureExtractCache = {
     dependsOn: buildAdjacency(evalCfg.dependencies).dependsOn,
@@ -533,7 +541,7 @@ export function evaluateLogHubDataset(id: LogHubDatasetId, config: AnalysisConfi
     record(conf.statOnly, statHit);
     record(conf.statThr, staticHit);
 
-    if (trainedModel.calibrated) {
+    if (trainedModel.calibrated && t + horizonMs <= store.end) {
       let maxProb: number | null = null;
       for (const svc of store.services) {
         const feat = extractCausalPredictionFeatures(store, det, c.anomalies, evalCfg, svc, w, evalCfg.forecastHorizonMinutes, featCache);
@@ -598,6 +606,7 @@ export function evaluateLogHubDataset(id: LogHubDatasetId, config: AnalysisConfi
       valEndMs: testStartMs,
       testEndMs: store.end,
     },
+    ...(block ? { blockDetection: block.metrics } : {}),
     detectors: [
       summarize("hybrid_ml_stat", "LogPulse Hybrid (ML + Statistical)", conf.hybrid),
       summarize("isolation_forest_only", "Isolation Forest (ML)", conf.ifOnly),

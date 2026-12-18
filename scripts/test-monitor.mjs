@@ -1,6 +1,6 @@
 // Run against a disposable migrated database after building both app and monitor.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, execFileSync } from "node:child_process";
 import { createServer } from "node:http";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -11,6 +11,8 @@ const database = process.env.LOGPULSE_TELEMETRY_TEST_DATABASE_URL;
 assert.ok(database, "Set LOGPULSE_TELEMETRY_TEST_DATABASE_URL to a disposable database");
 const pool = new pg.Pool({ connectionString: database, connectionTimeoutMillis: 3000 });
 const org = randomUUID();
+const sdk = process.argv.includes("--sdk");
+const dbToken = "lpi_" + randomBytes(32).toString("base64url");
 const token = "lpi_" + randomBytes(32).toString("base64url");
 const secret = randomBytes(32).toString("hex");
 const deliveries = [];
@@ -22,9 +24,9 @@ const receiver = createServer(async (req, res) => {
   assert.equal(mac, req.headers["x-logpulse-signature"]);
   const payload = JSON.parse(body);
   assert.equal(payload.id, req.headers["idempotency-key"]);
-  assert.equal(payload.service, "checkout");
+  if (!sdk) assert.equal(payload.service, "checkout");
   deliveries.push(body);
-  res.writeHead(deliveries.length === 1 ? 503 : 204).end();
+  res.writeHead(!sdk && deliveries.length === 1 ? 503 : 204).end();
 });
 const children = [];
 function start(args, extra) {
@@ -79,24 +81,77 @@ try {
   });
   await until(() => fetch(origin + "/api/live").then(r => r.ok, () => false));
   assert.equal((await send(0, 1, false, "bad")).status, 401);
-  const first = worker();
-  assert.equal((await send(0, 190, false)).status, 200);
-  await until(async () => (await pool.query("SELECT 1 FROM telemetry_streams WHERE org_id=$1", [org])).rowCount);
-  assert.equal(deliveries.length, 0);
-  const results = await Promise.all(Array.from({length: 12}, () => send(190, 40, true)));
-  assert.ok(results.every(r => r.status === 200));
-  const incidents = async () => (await pool.query("SELECT delivery,attempts FROM telemetry_incidents WHERE org_id=$1", [org])).rows;
-  await until(async () => (await incidents())[0]?.attempts === 1);
-  await stop(first);
-  worker();
-  worker();
-  await until(async () => (await incidents())[0]?.delivery === "sent");
-  assert.deepEqual(await incidents(), [{ delivery: "sent", attempts: 2 }]);
-  assert.equal(deliveries.length, 2);
-  assert.equal(deliveries[0], deliveries[1]);
-  const batches = await pool.query("SELECT state FROM telemetry_batches WHERE org_id=$1", [org]);
-  assert.deepEqual(batches.rows, [{ state: "done" }, { state: "done" }]);
-  console.log("PASS: OTLP → PostgreSQL → incident → signed webhook, 503, process restart, retry and dedupe");
+  if (sdk) {
+    await pool.query(`INSERT INTO telemetry_credentials(id,org_id,service,token_hash,expires_at)
+      VALUES ($1,$2,'db',$3,now()+interval '1 hour')`,
+      [randomUUID(), org, createHash("sha256").update(dbToken).digest("hex")]);
+    worker();
+    const sender = spawn("python3", ["scripts/otel-source.py"], {
+      env: { ...process.env, TEST_CHECKOUT: token, TEST_DB: dbToken, TEST_ORIGIN: origin }, stdio:"inherit",
+    });
+    assert.equal((await once(sender,"exit"))[0], 0);
+    await until(async () => !(await pool.query("SELECT 1 FROM telemetry_batches WHERE org_id=$1 AND state!='done'", [org])).rowCount);
+    const rows = (await pool.query("SELECT service,history AS events FROM telemetry_streams WHERE org_id=$1", [org])).rows;
+    const events = rows.flatMap(r => r.events);
+    assert.equal(events.filter(e => e.signal === "span").length, 80);
+    assert.equal(events.filter(e => !e.signal).length, 380);
+    assert.ok(events.some(e => e.metrics?.queue_depth === 42));
+    await until(() => deliveries.length > 0);
+    await until(async () => (await pool.query("SELECT 1 FROM telemetry_incidents WHERE org_id=$1 AND delivery='sent'", [org])).rowCount);
+    const result = (await pool.query("SELECT detail FROM telemetry_incidents WHERE org_id=$1", [org])).rows;
+    assert.equal(result.length,1);
+    assert.deepEqual(result[0].detail.incident.affectedServices.sort(), ["checkout","db"]);
+    assert.equal(result[0].detail.incident.hypotheses[0].service, "db");
+    assert.ok(result[0].detail.traceEvidence.length);
+    assert.equal(deliveries.length,1);
+    const alert = JSON.parse(deliveries[0]);
+    assert.equal(alert.rootCauseCandidate, "db");
+    assert.deepEqual(alert.affectedServices.sort(), ["checkout","db"]);
+    if (process.argv.includes("--restore")) {
+      // Use the disposable CI service's own client and a new database. No
+      // writes to the source database during recovery verification.
+      const container = process.env.PG_SERVICE;
+      assert.match(container, /^[a-f0-9]{12,64}$/);
+      const target = "restore_" + randomBytes(8).toString("hex");
+      const run = (args, input) => execFileSync("docker", ["exec","-i",container,...args],
+        { input, maxBuffer: 64*1024*1024 });
+      const dump = run(["pg_dump","-U","logpulse","-Fc","logpulse"]);
+      run(["createdb","-U","logpulse",target]);
+      run(["pg_restore","--exit-on-error","-U","logpulse","-d",target],dump);
+      const restored = new URL(database);
+      restored.pathname = "/" + target;
+      const check = new pg.Client({connectionString:restored.href});
+      await check.connect();
+      try {
+        const recovered = await check.query(
+          "SELECT detail FROM telemetry_incidents WHERE org_id=$1 AND delivery='sent'", [org]);
+        assert.deepEqual(recovered.rows, result);
+        assert.equal((await check.query("SELECT 1 FROM telemetry_streams WHERE org_id=$1", [org])).rowCount, 2);
+      } finally {
+        await check.end();
+      }
+    }
+    console.log("PASS: Python OTLP SDK", events.length, "records,", result[0].detail.traceEvidence[0].summary);
+  } else {
+    const first = worker();
+    assert.equal((await send(0, 190, false)).status, 200);
+    await until(async () => (await pool.query("SELECT 1 FROM telemetry_streams WHERE org_id=$1", [org])).rowCount);
+    assert.equal(deliveries.length, 0);
+    const results = await Promise.all(Array.from({length: 12}, () => send(190, 40, true)));
+    assert.ok(results.every(r => r.status === 200));
+    const incidents = async () => (await pool.query("SELECT delivery,attempts FROM telemetry_incidents WHERE org_id=$1", [org])).rows;
+    await until(async () => (await incidents())[0]?.attempts === 1);
+    await stop(first);
+    worker();
+    worker();
+    await until(async () => (await incidents())[0]?.delivery === "sent");
+    assert.deepEqual(await incidents(), [{ delivery: "sent", attempts: 2 }]);
+    assert.equal(deliveries.length, 2);
+    assert.equal(deliveries[0], deliveries[1]);
+    const batches = await pool.query("SELECT state FROM telemetry_batches WHERE org_id=$1", [org]);
+    assert.deepEqual(batches.rows, [{ state: "done" }, { state: "done" }]);
+    console.log("PASS: OTLP → PostgreSQL → incident → signed webhook, 503, process restart, retry and dedupe");
+  }
 } finally {
   await Promise.all(children.map(stop));
   receiver.close();
