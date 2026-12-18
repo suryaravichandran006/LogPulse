@@ -82,7 +82,13 @@ test("full operator workflow executes cleanly across all views", async ({ page }
   await page.getByRole("button", { name: "LogHub", exact: true }).click({ timeout: 20000 });
   await page.getByRole("button", { name: "LogHub", exact: true }).click({ timeout: 30_000 });
   await expect(page.getByText(/Real-world LogHub validation/i)).toBeVisible({ timeout: 20_000 });
-  await expect(page.getByText(/Authentic LogHub/i).first()).toBeVisible();
+  const fallbackOnly = process.env.LOGPULSE_E2E_DATASET_PROVENANCE === "synthetic-fallback";
+  if (fallbackOnly) {
+    await expect(page.getByText("Synthetic Fallback", { exact: true })).toHaveCount(3);
+    await expect(page.getByText("Authentic LogHub", { exact: true })).toHaveCount(0);
+  } else {
+    await expect(page.getByText("Authentic LogHub", { exact: true })).toHaveCount(3);
+  }
 
   expect(pageErrors).toEqual([]);
   expect(serverErrors).toEqual([]);

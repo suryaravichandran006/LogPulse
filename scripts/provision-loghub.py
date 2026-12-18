@@ -11,11 +11,13 @@ ROOT = Path(__file__).resolve().parents[1] / "data" / "loghub"
 FILES = json.loads((ROOT / "manifest.json").read_text())["files"]
 
 
-def download(url, destination):
+def download(meta, destination):
+    headers = [arg for name, value in meta.get("headers", {}).items()
+               for arg in ("-H", f"{name}: {value}")]
     subprocess.run(["curl", "--fail", "--silent", "--show-error", "--location",
                     "--retry", "3", "--max-time", "600", "--proto", "=https",
-                    "-H", "Accept: application/vnd.github.raw",
-                    "-o", str(destination), url], check=True)
+                    "--proto-redir", "=https", *headers,
+                    "-o", str(destination), meta["url"]], check=True)
 
 
 def provision(name, work):
@@ -28,7 +30,7 @@ def provision(name, work):
     if not name.endswith(".log"):
         raise FileNotFoundError(f"Restore tracked labels from git: {name}")
     source = work / "source"
-    download(meta["url"], source)
+    download(meta, source)
     if name == "BGL_2005-06-08.log":
         # Match the calendar date printed in column 3, not the Unix UTC day.
         with zipfile.ZipFile(source) as archive:

@@ -19,8 +19,8 @@ const MANIFEST_PATH = path.join(DATA_DIR, "manifest.json");
 
 const SOURCES = {
   "HDFS_2k.log": {
-    url: "https://api.github.com/repos/logpai/loghub/contents/HDFS/HDFS_2k.log",
-    headers: { Accept: "application/vnd.github.raw" },
+    url: "https://raw.githubusercontent.com/logpai/loghub/dd61d0952749ee7963bde24220d1be5ede023033/HDFS/HDFS_2k.log",
+    headers: {},
     source: "logpai/loghub (HDFS/HDFS_2k.log)",
     license: "MIT",
   },
@@ -31,8 +31,8 @@ const SOURCES = {
     license: "MIT",
   },
   "BGL_2k.log": {
-    url: "https://api.github.com/repos/logpai/loghub/contents/BGL/BGL_2k.log",
-    headers: { Accept: "application/vnd.github.raw" },
+    url: "https://raw.githubusercontent.com/logpai/loghub/dd61d0952749ee7963bde24220d1be5ede023033/BGL/BGL_2k.log",
+    headers: {},
     source: "logpai/loghub (BGL/BGL_2k.log)",
     license: "MIT",
   },
@@ -43,8 +43,8 @@ const SOURCES = {
     license: "Public Research Dataset (Oliner & Stearley 2007)",
   },
   "OpenStack_2k.log": {
-    url: "https://api.github.com/repos/logpai/loghub/contents/OpenStack/OpenStack_2k.log",
-    headers: { Accept: "application/vnd.github.raw" },
+    url: "https://raw.githubusercontent.com/logpai/loghub/dd61d0952749ee7963bde24220d1be5ede023033/OpenStack/OpenStack_2k.log",
+    headers: {},
     source: "logpai/loghub (OpenStack/OpenStack_2k.log)",
     license: "MIT",
   },
