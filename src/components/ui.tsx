@@ -74,7 +74,7 @@ export function RiskBadge({ cls, score }: { cls: RiskClass; score?: number }) {
       title="Heuristic risk score 0–100 (not a probability)"
     >
       <s.Icon className="h-3 w-3" aria-hidden /> {s.label}
-      {score !== undefined && <span className="opacity-80">· {score.toFixed(0)}</span>}
+      {score !== undefined && <span>· {score.toFixed(0)}</span>}
     </span>
   );
 }

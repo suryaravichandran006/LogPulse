@@ -82,6 +82,11 @@ export default function Overview() {
   const forecast = breach?.etaWindow
     ? { from: breach.etaWindow.fromMs, to: breach.etaWindow.toMs, label: "Estimate" }
     : null;
+  const relativeWindow = forecast
+    ? `${Math.max(0, Math.ceil((forecast.from - a.asOfMs) / 60000))}–${Math.max(0, Math.ceil((forecast.to - a.asOfMs) / 60000))} min`
+    : null;
+  const forecastService = a.services.find((service) => service.service === breach?.service)?.label ?? breach?.service;
+  const headline = !a.baselineReady ? "Baseline still forming" : lead ? `${lead.label} leads the risk ranking` : "No services observed at this cutoff";
   return (
     <div className="space-y-4">
       <PageHeader title="Overview" subtitle={a.dataset.name + " · " + fmtDT(a.asOfMs)}>
@@ -98,6 +103,17 @@ export default function Overview() {
           Open Incident Replay and advance time.
         </Disclosure>
       )}
+      <section aria-label="Operational briefing" className="grid gap-2 rounded-xl border border-line bg-panel px-5 py-4 lg:grid-cols-[1fr_auto] lg:items-center">
+        <div>
+          <p className="text-xs font-medium text-accent">Operational briefing</p>
+          <h2 className="mt-1 text-xl font-semibold tracking-tight">{headline}</h2>
+          <p className="mt-1 text-sm text-mute">
+            {a.baselineReady && lead ? `${a.system.servicesAtRisk} of ${a.services.filter((service) => service.status !== "unknown").length} observed services at risk. ` : ""}
+            {forecast && forecastService ? `${forecastService}: estimated threshold crossing in ${relativeWindow} from the analysis cutoff.` : "No threshold-crossing window is available."}
+          </p>
+        </div>
+        {forecast && breach && <Link className="action justify-self-start" href={`/predictive?service=${encodeURIComponent(breach.service)}`}>Inspect forecast</Link>}
+      </section>
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         <Stat
           label="System health"
@@ -116,8 +132,8 @@ export default function Overview() {
         />
         <Stat
           label="Next threshold"
-          value={forecast ? fmtTime(forecast.from) : "—"}
-          sub={forecast ? breach.service + " · by " + fmtTime(forecast.to) + " UTC" : "No estimated crossing"}
+          value={relativeWindow ?? "—"}
+          sub={forecast ? fmtTime(forecast.from) + "–" + fmtTime(forecast.to) + " UTC" : "No estimated crossing"}
         />
       </div>
       <div className="grid gap-4 xl:grid-cols-3">
@@ -159,15 +175,13 @@ export default function Overview() {
                 </Link>
                 <RiskBadge cls={top.riskClass} score={top.riskScore} />
               </div>
-              <p className="font-medium">{top.title}</p>
+              <p className="font-medium">{top.hypotheses[0]?.title ?? top.title}</p>
               <p className="text-mute">
                 {top.affectedServices.length} services · {top.evidenceStrength.label} evidence
                 {top.predictedWindow &&
                   " · " + fmtTime(top.predictedWindow.fromMs) + "–" + fmtTime(top.predictedWindow.toMs) + " UTC"}
               </p>
-              <p>
-                <b>Hypothesis</b> · {top.hypotheses[0]?.title ?? "Unavailable"}
-              </p>
+              {!!top.affectedServices.length && <p className="text-mute">{top.affectedServices.join(", ")}</p>}
               {recs[0]?.incidentId === top.id && <p className="text-mute">{recs[0].action}</p>}
               <div className="flex flex-wrap gap-2 pt-2">
                 <Link className="action primary" href={"/incidents/" + top.id}>
@@ -225,13 +239,12 @@ export default function Overview() {
           </select>
         }
       >
-        <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-3">
+        <div className="divide-y divide-line">
           {ranked.map((s) => (
             <button
               key={s.service}
               onClick={() => router.push(`/predictive?service=${s.service}`)}
-              className="rounded-lg bg-panel2 p-4 hover:ring-1 hover:ring-accent text-left text-sm hover:border-accent"
-              aria-label={`${s.label}: ${s.status}, risk ${s.risk.score}`}
+              className="grid w-full items-center gap-2 rounded px-2 py-3 text-left text-sm hover:bg-panel2 md:grid-cols-[minmax(10rem,1.15fr)_minmax(4rem,.5fr)_minmax(8rem,1fr)_minmax(9rem,1fr)]"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="flex items-center gap-1.5 font-medium">
@@ -270,7 +283,7 @@ export default function Overview() {
           className="xl:col-span-1"
           subtitle="Deployments, anomalies, escalations, predictions, recovery"
         >
-          <ul className="max-h-80 space-y-1.5 overflow-y-auto text-sm">
+          <ul tabIndex={0} aria-label="System activity events" className="max-h-80 space-y-1.5 overflow-y-auto text-sm">
             {[...a.activity]
               .reverse()
               .slice(0, 18)

@@ -11,7 +11,6 @@ import {
   Bar,
   Btn,
   Card,
-  Disclosure,
   Empty,
   PageHeader,
   RiskBadge,
@@ -82,27 +81,14 @@ export default function IncidentDetail() {
   );
   return (
     <div className="space-y-4">
-      <PageHeader title={`${inc.id} · ${inc.title}`} subtitle={inc.summary}>
+      <PageHeader title={inc.title} subtitle={`${inc.id} · ${inc.affectedServices.length ? inc.affectedServices.join(", ") : "No affected services reported"}`}>
         <SeverityBadge sev={inc.severity} />
         <RiskBadge cls={inc.riskClass} score={inc.riskScore} />
-        <span className="rounded border border-line px-2 py-0.5 text-xs">
+        <span className="whitespace-nowrap rounded border border-line px-2 py-0.5 text-xs">
           Status: <b>{statusOf(inc, wf)}</b>
         </span>
       </PageHeader>
-      <Disclosure>
-        <b>{role}</b> · Audited workflow. All remediation actions remain strictly advisory or safely simulated — no
-        production infrastructure is ever modified automatically.
-      </Disclosure>
-      <Card
-        title="Triage actions"
-        actions={
-          msg && (
-            <span className="text-sm text-ink" role="status">
-              {msg}
-            </span>
-          )
-        }
-      >
+      <section aria-label="Incident actions" className="border-y border-line py-3">
         <div className="flex flex-wrap items-center gap-2">
           <Btn
             variant="primary"
@@ -182,58 +168,51 @@ export default function IncidentDetail() {
             </span>
           )}
         </div>
-      </Card>
+        <p className="mt-2 text-xs text-mute">
+          <b>{role}</b> · Actions are audited. Remediation is advisory or simulated; it never modifies production infrastructure.
+        </p>
+        {msg && <p className="mt-2 text-sm text-ink" role="status">{msg}</p>}
+      </section>
       <Sections labels={["Summary", "Root cause", "Evidence", "Impact", "Remediation", "Similar incidents", "Notes"]}>
         <>
           {" "}
           <div className="grid gap-4 lg:grid-cols-3">
             <Card title="Assessment" className="lg:col-span-1">
-              <dl className="grid grid-cols-[auto_1fr] gap-x-3 gap-y-1 text-sm">
-                <dt className="text-mute">Risk score</dt>
-                <dd className="tabnum">
-                  {inc.riskScore}/100 <span className="text-mute">(heuristic, not a probability)</span>
-                </dd>
-                <dt className="text-mute">Evidence strength</dt>
-                <dd className="capitalize">
-                  {inc.evidenceStrength.label} ({inc.evidenceStrength.index}/100){" "}
-                  <span className="text-mute normal-case">— separate from risk</span>
-                </dd>
-                <dt className="text-mute">Business priority</dt>
-                <dd className="tabnum">{inc.businessPriority}</dd>
-                <dt className="text-mute">First observed</dt>
-                <dd>{fmtDT(inc.firstObservedMs)}</dd>
-                <dt className="text-mute">Confirmed</dt>
-                <dd>{fmtDT(inc.confirmedAtMs)}</dd>
-                <dt className="text-mute">Predicted window</dt>
-                <dd>
-                  {inc.predictedWindow
-                    ? `${fmtTime(inc.predictedWindow.fromMs)}–${fmtTime(inc.predictedWindow.toMs)} UTC (${inc.predictedWindow.metric.replace(/_/g, " ")} on ${inc.predictedWindow.service}; threshold crossing ≠ outage)`
-                    : "Not estimable (insufficient or unstable trend, or no limit approaching)"}
-                </dd>
-                <dt className="text-mute">Affected</dt>
-                <dd>{inc.affectedServices.join(", ")}</dd>
-                <dt className="text-mute">State</dt>
-                <dd>{inc.active ? "Anomalies ongoing" : "Anomalies subsided"}</dd>
+              <div className="grid grid-cols-2 gap-4 border-b border-line pb-4">
+                <div><p className="text-xs text-mute">Risk score</p><p className="text-2xl font-semibold tabnum">{inc.riskScore}<span className="text-sm text-mute">/100</span></p><p className="text-xs text-mute">Heuristic, not probability</p></div>
+                <div><p className="text-xs text-mute">Evidence strength</p><p className="text-2xl font-semibold capitalize">{inc.evidenceStrength.label}</p><p className="text-xs text-mute">{inc.evidenceStrength.index}/100 evidence index</p></div>
+              </div>
+              <dl className="grid gap-3 py-4 text-sm">
+                <div><dt className="text-xs text-mute">Predicted threshold crossing</dt><dd>{inc.predictedWindow
+                  ? <><strong>{fmtTime(inc.predictedWindow.fromMs)}–{fmtTime(inc.predictedWindow.toMs)} UTC</strong><p className="text-xs text-mute">{inc.predictedWindow.metric.replace(/_/g, " ")} · {inc.predictedWindow.service} · not an outage prediction</p></>
+                  : "Not estimable at this cutoff"}</dd></div>
+                <div><dt className="text-xs text-mute">First observed</dt><dd>{fmtDT(inc.firstObservedMs)}</dd></div>
+                <div><dt className="text-xs text-mute">Confirmed</dt><dd>{fmtDT(inc.confirmedAtMs)}</dd></div>
               </dl>
-              <ul className="mt-2 list-disc pl-4 text-xs text-mute">
-                {inc.evidenceStrength.notes.map((n) => (
-                  <li key={n}>{n}</li>
-                ))}
-              </ul>
+              <details className="fold">
+                <summary>Methodology and context</summary>
+                <p className="mt-2 text-sm">{inc.summary}</p>
+                <p className="mt-2 text-sm">Business priority: {inc.businessPriority} · {inc.active ? "Anomalies ongoing" : "Anomalies subsided"}</p>
+                {!inc.predictedWindow && <p className="mt-2 text-sm">Insufficient or unstable trend, or no limit approaching.</p>}
+                <ul className="mt-2 list-disc pl-4 text-xs text-mute">{inc.evidenceStrength.notes.map((n) => <li key={n}>{n}</li>)}</ul>
+              </details>
             </Card>
             <Card
               title="Incident timeline"
               className="lg:col-span-2"
               subtitle="Chronological evidence; deployments are shown as associations only"
             >
-              <ol className="max-h-72 space-y-1 overflow-y-auto text-sm">
+              <ol className="max-h-96 overflow-y-auto pl-2 text-sm">
                 {inc.timeline.map((t, i) => (
-                  <li key={i} className="flex gap-2 border-l-2 border-line pl-2">
-                    <span className="tabnum w-11 shrink-0 text-mute">{fmtTime(t.ts)}</span>
-                    <span className="w-32 shrink-0 text-xs text-accent">{t.kind.replace(/_/g, " ")}</span>
-                    <span>
-                      <b>{t.service}</b> — {t.title}
-                    </span>
+                  <li key={i} className="relative border-l border-line pb-4 pl-4 last:pb-1">
+                    <span className="absolute -left-1 top-2 size-2 rounded-full bg-accent" aria-hidden="true" />
+                    <p className="flex flex-wrap gap-x-2 text-xs text-mute"><time dateTime={new Date(t.ts).toISOString()}>{fmtTime(t.ts)} UTC</time> <span className="capitalize text-accent">{t.kind.replace(/_/g, " ")}</span></p>
+                    <p className="mt-1 font-medium">{t.title}</p>
+                    <details className="mt-1 text-xs text-mute">
+                      <summary>Event details</summary>
+                      <p>{t.service} · {fmtDT(t.ts)}{t.severity ? ` · ${t.severity} severity` : ""}</p>
+                      {t.refId && a.evidence[t.refId] ? <EvidenceChip id={t.refId} /> : t.refId && <p>Reference: {t.refId}</p>}
+                    </details>
                   </li>
                 ))}
               </ol>

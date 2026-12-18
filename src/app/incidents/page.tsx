@@ -1,11 +1,14 @@
 "use client";
+import Link from "next/link";
+import { Drawer } from "@/components/Drawer";
 import { useMemo, useState } from "react";
 import { useApp } from "@/components/AppProvider";
-import { IncidentTable, statusOf } from "@/components/common";
-import { Btn, Card, Empty, PageHeader, inputCls } from "@/components/ui";
+import { EvidenceChip, statusOf } from "@/components/common";
+import { Btn, Card, Empty, PageHeader, RiskBadge, SeverityBadge, fmtDT, fmtTime, inputCls } from "@/components/ui";
 
 export default function IncidentCenter() {
   const { analysis: a, url } = useApp();
+  const [selected, setSelected] = useState("");
   const [sev, setSev] = useState("");
   const [svc, setSvc] = useState("");
   const [query, setQuery] = useState("");
@@ -27,22 +30,28 @@ export default function IncidentCenter() {
     [a, sev, svc, query, status, sort],
   );
   if (!a) return <Empty title="No analysis available" />;
+  const detail = list.find((item) => item.id === selected);
+  const recommendation = a.recommendations.find((item) => item.incidentId === detail?.id);
+  const filterCount = [query.trim(), status, sev, svc].filter(Boolean).length;
   return (
     <div className="space-y-4">
       <PageHeader title="Incident Center" subtitle="Review correlated anomalies and prioritize investigation.">
-        <a className="export" href={url("export", { type: "anomalies" })}>
-          Export anomalies CSV
-        </a>
-        <a className="export" href={url("export", { type: "recommendations" })}>
-          Export recommendations JSON
-        </a>
+        <details className="triage">
+          <summary className="action">Export evidence</summary>
+          <div className="mt-2 flex flex-wrap gap-2">
+            <a className="export" href={url("export", { type: "anomalies" })}>Anomalies CSV</a>
+            <a className="export" href={url("export", { type: "recommendations" })}>Recommendations JSON</a>
+          </div>
+        </details>
       </PageHeader>
-
-      <Card
-        title={`${list.length} incident candidate(s)`}
-        subtitle={`${a.anomalies.filter((x) => x.severity !== "info").length} actionable anomaly episodes were correlated into ${a.incidents.length} incident candidate(s)`}
-        actions={
-          <>
+      <section aria-label="Incident inbox" className="rounded-xl border border-line bg-panel">
+        <div className="border-b border-line px-4 py-3">
+          <h2 className="font-semibold">Investigation inbox</h2>
+          <p className="mt-1 text-sm text-mute" role="status">
+            {list.length} of {a.incidents.length} candidates · {a.incidents.filter((i) => i.active).length} active · {a.anomalies.filter((x) => x.severity !== "info").length} actionable anomaly episodes
+          </p>
+        </div>
+        <div role="group" aria-label="Incident filters" className="flex flex-wrap items-center gap-2 border-b border-line px-4 py-3">
             <input
               className={inputCls}
               placeholder="Find incident or service"
@@ -75,7 +84,7 @@ export default function IncidentCenter() {
                   setStatus("");
                 }}
               >
-                Clear filters
+                Clear {filterCount} {filterCount === 1 ? "filter" : "filters"}
               </Btn>
             )}
             <select
@@ -97,11 +106,33 @@ export default function IncidentCenter() {
                 </option>
               ))}
             </select>
-          </>
-        }
-      >
+        </div>
         {list.length ? (
-          <IncidentTable incidents={list} workflow={a.workflow} />
+          <ul className="divide-y divide-line">
+            {list.map((item) => (
+              <li key={item.id} className="relative grid items-start gap-3 px-4 py-4 hover:bg-panel2/50 sm:grid-cols-2 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)_minmax(0,1fr)_auto]">
+                <button type="button" className="absolute inset-0 z-10 rounded-none focus-visible:outline-offset-[-3px]" aria-label={`Preview ${item.id}: ${item.title}`} onClick={() => setSelected(item.id)} />
+                <div className="min-w-0">
+                  <Link href={`/incidents/${item.id}`} className="relative z-20 inline-flex min-h-6 items-center font-semibold hover:text-accent">{item.title}</Link>
+                  <p className="mt-1 text-xs text-mute">{item.id} · last observed {fmtDT(item.lastObservedMs)}</p>
+                </div>
+                <div className="min-w-0">
+                  <p className="mb-1 text-xs text-mute">Affected services</p>
+                  {item.affectedServices.slice(0, 2).join(", ") || "None reported"}
+                  {item.affectedServices.length > 2 && <span className="ml-1 text-mute">+{item.affectedServices.length - 2}</span>}
+                </div>
+                <div>
+                  <p className="mb-1 text-xs text-mute">Threshold window</p>
+                  {item.predictedWindow ? `${fmtTime(item.predictedWindow.fromMs)}–${fmtTime(item.predictedWindow.toMs)} UTC` : "Not estimable"}
+                </div>
+                <div className="flex flex-wrap items-center gap-2">
+                  <SeverityBadge sev={item.severity} />
+                  <RiskBadge cls={item.riskClass} score={item.riskScore} />
+                  <span className="whitespace-nowrap rounded-md border border-line px-2 py-1 text-xs">{statusOf(item, a.workflow[item.id])}</span>
+                </div>
+              </li>
+            ))}
+          </ul>
         ) : a.incidents.length ? (
           <Empty title="No matches" hint="Clear filters to see all candidates." />
         ) : (
@@ -114,7 +145,22 @@ export default function IncidentCenter() {
             }
           />
         )}
-      </Card>
+      </section>
+      {detail && (
+        <Drawer title={detail.id} onDismiss={() => setSelected("")}>
+          <div className="space-y-4">
+            <h3 className="text-xl font-semibold">{detail.title}</h3>
+            <div className="flex flex-wrap gap-2"><SeverityBadge sev={detail.severity} /><RiskBadge cls={detail.riskClass} score={detail.riskScore} /></div>
+            <p>{detail.summary}</p>
+            <div><h4 className="font-semibold">Leading hypothesis</h4><p>{detail.hypotheses[0]?.title ?? "Unavailable"}</p></div>
+            <div><h4 className="font-semibold">Affected services</h4><p>{detail.affectedServices.join(", ")}</p></div>
+            <div><h4 className="font-semibold">Recommended investigation</h4><p>{recommendation?.action ?? "No recommendation available"}</p></div>
+            <p className="text-sm text-mute">Owner · {a.workflow[detail.id]?.owner ?? "Unassigned"}</p>
+            <div className="flex flex-wrap gap-2">{detail.hypotheses[0]?.supportingEvidence.slice(0, 3).map((id) => <EvidenceChip key={id} id={id} />)}</div>
+            <Link className="action primary" href={`/incidents/${detail.id}`}>Investigate incident</Link>
+          </div>
+        </Drawer>
+      )}
       <details className="fold">
         <summary>Anomaly episodes · {a.anomalies.length}</summary>
         <Card

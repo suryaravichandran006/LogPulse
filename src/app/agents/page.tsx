@@ -1,5 +1,8 @@
 "use client";
-import { RefreshCw } from "lucide-react";
+import Link from "next/link";
+import { useState } from "react";
+import { Drawer } from "@/components/Drawer";
+import { ArrowDownRight, ArrowRight, RefreshCw } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 
 import { Btn, Card, Empty, PageHeader, cx, fmtDT } from "@/components/ui";
@@ -15,6 +18,8 @@ const TONE: Record<string, string> = {
 
 export default function Agents() {
   const { analysis: a, rerun, loading, role } = useApp();
+  const [selection, setSelection] = useState<{ id: string; runId: string } | null>(null);
+  const g = selection && selection.runId === a?.run.runId ? a.agents.find((stage) => stage.id === selection.id) : null;
   if (!a) return <Empty title="No analysis available" />;
   return (
     <div className="space-y-4">
@@ -63,28 +68,52 @@ export default function Agents() {
           </ul>
         </Card>
       </details>
-      <div className="space-y-3">
-        {a.agents.map((g, i) => (
-          <details className="agent surface" key={g.id}>
-            <summary>
-              <span className="text-mute">0{i + 1}</span>
-              <b>{g.agent}</b>
-              <span className={TONE[g.status]}>{g.status}</span>
-              <span>
-                {g.inputCount.toLocaleString()} {g.inputLabel} → {g.outputCount} {g.outputLabel}
-              </span>
-              <span className="duration">{g.durationMs} ms</span>
-            </summary>
-            <Card
-              className="h-full flex-1"
-              title={
-                <span className="flex items-center gap-2">
-                  {i + 1}. {g.agent}
-                  <span className={cx("rounded border px-1.5 text-xs font-medium", TONE[g.status])}>{g.status}</span>
+      <section aria-labelledby="agent-pipeline-title" className="space-y-3">
+        <div>
+          <h2 id="agent-pipeline-title" className="text-lg font-semibold">Analysis pipeline</h2>
+          <p className="text-sm text-mute">Handoffs recorded for this run. Durations are measured server-side per stage, not end-to-end latency.</p>
+        </div>
+        <ol className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
+          {a.agents.map((stage) => (
+            <li key={stage.id} className="min-w-0">
+              <button
+                type="button"
+                aria-haspopup="dialog"
+                onClick={() => setSelection({ id: stage.id, runId: a.run.runId })}
+                className="surface group flex h-full w-full flex-col gap-3 p-4 text-left hover:border-accent"
+              >
+                <span className="flex w-full flex-wrap items-center justify-between gap-2">
+                  <span className={cx("rounded border px-1.5 py-0.5 text-xs capitalize", TONE[stage.status])}>{stage.status}</span>
+                  <span className="tabnum text-xs text-mute">{stage.durationMs} ms</span>
                 </span>
-              }
-              subtitle={`${g.durationMs} ms · ${g.retries} retr${g.retries === 1 ? "y" : "ies"}`}
-            >
+                <strong className="min-h-10 text-sm leading-snug">{stage.agent.replace(/ Agent$/, "")}</strong>
+                <span className="grid gap-1 text-xs">
+                  <span><span className="text-mute">In:</span> {stage.inputCount.toLocaleString()} {stage.inputLabel}</span>
+                  <span><span className="text-mute">Out:</span> {stage.outputCount.toLocaleString()} {stage.outputLabel}</span>
+                  <span><span className="text-mute">Evidence passed:</span> {stage.evidencePassed.toLocaleString()}</span>
+                </span>
+                <span className="mt-auto flex items-center gap-1 text-xs font-medium text-accent">Inspect stage <ArrowRight aria-hidden size={13} /></span>
+              </button>
+            </li>
+          ))}
+        </ol>
+        {a.agents.some((stage) => stage.messagesOut?.length) ? (
+          <ul className="divide-y divide-line rounded-xl border border-line bg-panel px-4" aria-label="Recorded stage handoffs">
+            {a.agents.flatMap((stage) => (stage.messagesOut ?? []).map((message, index) => (
+              <li key={stage.id + index} className="grid gap-1 py-3 sm:grid-cols-[minmax(16rem,1fr)_2fr] sm:gap-4">
+                <div className="flex gap-2 text-xs font-medium"><ArrowDownRight size={15} className="shrink-0 text-accent" aria-hidden />{message.from.replace(/ Agent$/, "")} → {message.to.replace(/ Agent$/, "")}</div>
+                <p className="text-xs text-mute">{message.summary}</p>
+              </li>
+            )))}
+          </ul>
+        ) : <p className="rounded-xl border border-line p-4 text-sm text-mute">No handoffs were recorded for this run.</p>}
+      </section>
+      {g && (
+        <Drawer title={g.agent} onDismiss={() => setSelection(null)}>
+          <Card
+            title={<span className={cx("rounded border px-1.5 text-xs font-medium capitalize", TONE[g.status])}>{g.status}</span>}
+            subtitle={`${g.durationMs} ms · ${g.retries} retr${g.retries === 1 ? "y" : "ies"}`}
+          >
               <div className="space-y-1.5 text-sm">
                 <p className="tabnum">
                   <b>{g.inputCount.toLocaleString()}</b> {g.inputLabel} → <b>{g.outputCount.toLocaleString()}</b>{" "}
@@ -130,7 +159,7 @@ export default function Agents() {
                     <ul className="mt-0.5 space-y-0.5 text-xs text-sky-300">
                       {g.messagesOut.map((m, idx) => (
                         <li key={idx}>
-                          → {m.to}: {m.summary}
+                          {m.from} → {m.to} · {m.itemCount.toLocaleString()} items · {m.summary}
                         </li>
                       ))}
                     </ul>
@@ -142,25 +171,36 @@ export default function Agents() {
                   </p>
                 ))}
                 {g.error && <p className="text-xs text-red-300">Error: {g.error}</p>}
+                {g.agent === "Correlation & Root Cause Agent" && a.incidents.length > 0 && (
+                  <div>
+                    <h3 className="font-semibold">Incident candidates</h3>
+                    <ul className="mt-1 space-y-1">
+                      {a.incidents.map((incident) => (
+                        <li key={incident.id}>
+                          <Link className="text-accent underline" href={`/incidents/${encodeURIComponent(incident.id)}`}>{incident.id} · {incident.title}</Link>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
               </div>
-            </Card>
-          </details>
-        ))}
-      </div>
+          </Card>
+        </Drawer>
+      )}
       <details className="fold">
         <summary>How the pipeline works</summary>
         <Card title="Orchestration notes">
           <ul className="list-disc pl-5 text-sm text-mute">
             <li>
               Execution order: Log Intelligence → Correlation &amp; Root Cause → Predictive Risk → Remediation → Advisor.
-              Each stage depends on the previous stage&apos;s output, so there is no unsafe parallelism.
+              The observed handoffs above summarize what this run recorded; they do not represent every dependency or shared input.
             </li>
             <li>
               Failed agents are retried once; dependent agents are skipped and the run is marked <i>partial</i> with the
               successful outputs preserved.
             </li>
             <li>
-              Bounded execution: no autonomous loops; each agent runs once per analysis time. Replay requests are cancelled
+              Bounded execution: no autonomous loops; each stage is bounded to the selected analysis time. Replay requests are cancelled
               client-side when superseded.
             </li>
             <li>

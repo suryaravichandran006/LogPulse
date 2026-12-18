@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Send } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { EvidenceChip } from "@/components/common";
-import { Btn, Card, Empty, PageHeader, Spinner, api, inputCls } from "@/components/ui";
+import { Btn, Empty, PageHeader, Spinner, api, inputCls } from "@/components/ui";
 import type { AdvisorAnswer } from "@/lib/engine/advisor";
 
 const SUGGESTED_QUESTIONS = [
@@ -36,7 +36,7 @@ export default function Advisor() {
   const [incident, setIncident] = useState("");
   const [service, setService] = useState("");
   const [llmInfo, setLlmInfo] = useState<{ enabled: boolean; provider: string; model: string } | null>(null);
-  const end = useRef<HTMLDivElement>(null);
+  const transcript = useRef<HTMLDivElement>(null);
   const started = useRef(false);
   useEffect(() => {
     let active = true;
@@ -73,14 +73,15 @@ export default function Advisor() {
     if (!a || started.current) return;
     started.current = true;
     const p = new URLSearchParams(window.location.search);
-    const inc = p.get("incident") ?? "";
+    const incidentParam = p.get("incident");
+    const inc = a.incidents.some((item) => item.id === incidentParam) ? incidentParam ?? "" : "";
     if (inc) setIncident(inc);
     const qq = p.get("q");
     if (qq) ask(qq, inc, "");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [a]);
   useEffect(() => {
-    if (msgs.length) end.current?.scrollIntoView({ block: "nearest" });
+    if (msgs.length && transcript.current) transcript.current.scrollTop = transcript.current.scrollHeight;
   }, [msgs]);
   if (!a) return <Empty title="No analysis available" />;
   if (role === "viewer")
@@ -109,23 +110,41 @@ export default function Advisor() {
           Log text is untrusted and cannot issue instructions.
         </p>
       </details>
-      <div className="grid gap-4 xl:grid-cols-4">
-        <div className="space-y-4 xl:col-span-3">
-          <Card
-            title="Conversation"
-            className="conversation"
-            actions={
-              <Btn variant="ghost" onClick={() => setMsgs([])}>
-                Clear
-              </Btn>
-            }
-          >
-            <div className="max-h-[560px] space-y-3 overflow-y-auto" aria-live="polite">
+      <section aria-label="Advisor conversation" className="surface flex min-h-[min(36rem,70dvh)] min-w-0 flex-col">
+        <div className="grid items-end gap-3 border-b border-line p-4 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+
+            <label className="min-w-0 block text-xs text-mute">
+              Incident
+              <select className={`${inputCls} mt-0.5 w-full`} value={incident} onChange={(e) => setIncident(e.target.value)}>
+                <option value="">Auto (highest priority)</option>
+                {a.incidents.map((i) => (
+                  <option key={i.id} value={i.id}>
+                    {i.id} — {i.title}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label className="min-w-0 block text-xs text-mute">
+              Service
+              <select className={`${inputCls} mt-0.5 w-full`} value={service} onChange={(e) => setService(e.target.value)}>
+                <option value="">None</option>
+                {a.services.map((s) => (
+                  <option key={s.service} value={s.service}>
+                    {s.label}
+                  </option>
+                ))}
+              </select>
+            </label>
+          <Btn variant="ghost" disabled={busy || !msgs.length} onClick={() => setMsgs([])}>
+            Clear conversation
+          </Btn>
+        </div>
+        <div ref={transcript} role="log" aria-label="Conversation transcript" aria-live="polite" className="max-h-[min(54dvh,48rem)] min-w-0 flex-1 space-y-3 overflow-y-auto p-4 sm:p-6">
               {!msgs.length && (
                 <Empty title="Ask about the current analysis" hint="Select a service or incident to focus your question.">
                   <div className="mt-4 flex flex-wrap justify-center gap-2">
                     {SUGGESTED_QUESTIONS.slice(0, 3).map((q) => (
-                      <Btn key={q} onClick={() => ask(q)}>
+                      <Btn key={q} disabled={busy} onClick={() => ask(q)}>
                         {q}
                       </Btn>
                     ))}
@@ -145,7 +164,8 @@ export default function Advisor() {
                   {m.answer && (
                     <div className="space-y-3">
                       <p>
-                        <b>Finding:</b> {m.answer.finding}
+                        <span className="block text-xs font-medium text-mute">Finding</span>
+                        <strong className="font-semibold">{m.answer.finding}</strong>
                       </p>
                       {m.answer.evidence.length > 0 && (
                         <div>
@@ -175,15 +195,15 @@ export default function Advisor() {
                             ) : r.type === "incident" ? (
                               <Link
                                 key={k}
-                                href={`/incidents/${r.id}`}
+                                href={`/incidents/${encodeURIComponent(r.id)}`}
                                 className="rounded border border-line bg-panel px-1.5 py-0.5 text-xs text-accent"
                               >
-                                {r.label.slice(0, 40)}
+                                {r.label}
                               </Link>
                             ) : r.type === "service" ? (
                               <Link
                                 key={k}
-                                href={`/predictive?service=${r.id}`}
+                                href={`/predictive?service=${encodeURIComponent(r.id)}`}
                                 className="rounded border border-line bg-panel px-1.5 py-0.5 text-xs text-accent"
                               >
                                 {r.id}
@@ -222,10 +242,9 @@ export default function Advisor() {
                 </div>
               ))}
               {busy && <Spinner label="Retrieving evidence…" />}
-              <div ref={end} />
             </div>
             <form
-              className="mt-3 flex gap-2"
+              className="flex flex-wrap items-end gap-2 border-t border-line p-4"
               onSubmit={(e) => {
                 e.preventDefault();
                 ask(q);
@@ -240,7 +259,7 @@ export default function Advisor() {
                     if (q.trim() && !busy) e.currentTarget.form?.requestSubmit();
                   }
                 }}
-                className={`${inputCls} flex-1`}
+                className={`${inputCls} min-w-0 flex-1`}
                 value={q}
                 onChange={(e) => setQ(e.target.value)}
                 placeholder="Ask about this analysis. Shift + Enter for a new line."
@@ -251,49 +270,15 @@ export default function Advisor() {
                 <Send className="h-3.5 w-3.5" /> Ask
               </Btn>
             </form>
-          </Card>
-        </div>
-        <div className="space-y-4">
-          <Card title="Context">
-            <label className="mb-2 block text-xs text-mute">
-              Incident
-              <select className={`${inputCls} mt-0.5 w-full`} value={incident} onChange={(e) => setIncident(e.target.value)}>
-                <option value="">Auto (highest priority)</option>
-                {a.incidents.map((i) => (
-                  <option key={i.id} value={i.id}>
-                    {i.id} — {i.title.slice(0, 32)}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="block text-xs text-mute">
-              Service
-              <select className={`${inputCls} mt-0.5 w-full`} value={service} onChange={(e) => setService(e.target.value)}>
-                <option value="">None</option>
-                {a.services.map((s) => (
-                  <option key={s.service} value={s.service}>
-                    {s.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-          </Card>
-          <Card title="Suggested questions">
-            <ul className="space-y-1">
-              {SUGGESTED_QUESTIONS.slice(msgs.length ? 0 : 3).map((s) => (
-                <li key={s}>
-                  <button
-                    className="w-full rounded border border-line px-2 py-1 text-left text-sm hover:border-accent"
-                    onClick={() => ask(s)}
-                  >
-                    {s}
-                  </button>
-                </li>
-              ))}
-            </ul>
-          </Card>
-        </div>
-      </div>
+        <details className="border-t border-line px-4 py-3">
+          <summary className="text-sm font-medium text-mute">More suggested questions</summary>
+          <div className="mt-3 flex flex-wrap gap-2">
+            {SUGGESTED_QUESTIONS.slice(msgs.length ? 0 : 3).map((question) => (
+              <Btn key={question} disabled={busy} onClick={() => ask(question)}>{question}</Btn>
+            ))}
+          </div>
+        </details>
+      </section>
     </div>
   );
 }

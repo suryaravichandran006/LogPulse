@@ -80,6 +80,7 @@ test("full operator workflow executes cleanly across all views", async ({ page }
   await expect(runBtn).toBeVisible();
   await runBtn.click();
   await page.getByRole("button", { name: "LogHub", exact: true }).click({ timeout: 20000 });
+  await page.getByRole("button", { name: "LogHub", exact: true }).click({ timeout: 30_000 });
   await expect(page.getByText(/Real-world LogHub validation/i)).toBeVisible({ timeout: 20_000 });
   await expect(page.getByText(/Authentic LogHub/i).first()).toBeVisible();
 

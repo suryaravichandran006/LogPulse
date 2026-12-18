@@ -166,11 +166,11 @@ export default function Evaluation() {
       )}
       {res && lp && st && (
         <>
-          <Disclosure tone="warn">
-            <b>Read with care:</b> {res.aggregate.scenarios} synthetic scenarios ({res.aggregate.incidentScenarios} incidents
-            + {res.aggregate.benignScenarios} benign) plus {res.loghub?.length ?? 0} LogHub benchmark datasets (HDFS, BGL,
-            OpenStack). Config {res.configVersion} · evaluated <time>{res.runAt}</time>.
-          </Disclosure>
+          <section aria-label="Evaluation scope" className="grid gap-3 border-y border-line py-4 sm:grid-cols-3">
+            <div><p className="text-xs text-mute">Synthetic scenarios</p><p className="font-medium">{res.aggregate.incidentScenarios} incident · {res.aggregate.benignScenarios} benign</p></div>
+            <div><p className="text-xs text-mute">Authentic benchmarks</p><p className="font-medium">{res.loghub?.length ?? 0} LogHub datasets · reported separately</p></div>
+            <div><p className="text-xs text-mute">Configuration & evaluation time</p><p className="font-medium">Config {res.configVersion} · <time>{res.runAt}</time></p></div>
+          </section>
           <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
             {[
               ["Precision", lp.precision],
@@ -189,6 +189,15 @@ export default function Evaluation() {
                   title="Detector comparison (step-level)"
                   subtitle="Hybrid (ML + Stat) vs Isolation Forest (ML) vs Static Thresholds. Computed chronologically with zero future leakage."
                 >
+                  <div className="mb-4 grid gap-3">
+                    {([["LogPulse Hybrid", lp.f1], ["Isolation Forest", ifOnly?.f1], ["Static Threshold", st.f1]] as const).map(([name, score]) => (
+                      <div key={name} className="text-xs">
+                        <div className="mb-1 flex justify-between gap-2"><span>{name} · F1</span><strong>{pctf(score ?? null)}</strong></div>
+                        {score != null && <Bar value={score} color="var(--accent)" label={name + " F1"} />}
+                      </div>
+                    ))}
+                  </div>
+                  <div className="overflow-x-auto" tabIndex={0} role="region" aria-label="Exact detector metrics">
                   <table className="w-full text-left text-sm">
                     <thead className="text-xs uppercase text-mute">
                       <tr>
@@ -241,8 +250,9 @@ export default function Evaluation() {
                       />
                     </tbody>
                   </table>
+                  </div>
                 </Card>
-                <Card title="Root cause, forecasting & probability calibration">
+                <Card title="Root cause and forecast validation">
                   <dl className="grid grid-cols-[1fr_auto] gap-y-1.5 text-sm">
                     <dt>Root-cause top-1 accuracy (at onset)</dt>
                     <dd className="tabnum font-medium">{pctf(res.aggregate.rootTop1, 0)}</dd>
@@ -252,6 +262,16 @@ export default function Evaluation() {
                     <dd className="tabnum font-medium">{pctf(res.aggregate.typeAccuracy, 0)}</dd>
                     <dt>Alert reduction via correlation (anomalies → incidents)</dt>
                     <dd className="tabnum font-medium">{pctf(res.aggregate.alertReduction, 0)}</dd>
+                  </dl>
+                  <h3 className="mt-5 border-t border-line pt-4 text-sm font-semibold">Threshold crossing</h3>
+                  <div className="my-3 space-y-2 text-xs">
+                    <p>{res.aggregate.forecast.hits} observed crossings of {res.aggregate.forecast.issued} claimed crossings</p>
+                    {res.aggregate.forecast.issued > 0 && (
+                      <Bar value={res.aggregate.forecast.hits / res.aggregate.forecast.issued}
+                        color="var(--accent)" label="Share of claimed crossings observed" />
+                    )}
+                  </div>
+                  <dl className="grid grid-cols-[1fr_auto] gap-x-2 gap-y-1.5 text-sm">
                     <dt>Forecasts claiming crossing within horizon</dt>
                     <dd className="tabnum">{res.aggregate.forecast.issued}</dd>
                     <dt>…that actually crossed (+1 window)</dt>
@@ -262,6 +282,9 @@ export default function Evaluation() {
                     <dd className="tabnum">{fmtMin(res.aggregate.forecast.maeMin)}</dd>
                     <dt>Forecast interval empirical coverage</dt>
                     <dd className="tabnum">{pctf(res.aggregate.forecast.intervalCoverage, 0)}</dd>
+                  </dl>
+                  <h3 className="mt-5 border-t border-line pt-4 text-sm font-semibold">Probability calibration</h3>
+                  <dl className="mt-2 grid grid-cols-[1fr_auto] gap-x-2 gap-y-1.5 text-sm">
                     <dt>Brier score ({cal?.protocol ?? "LOSO"})</dt>
                     <dd className="tabnum font-medium">{f(cal?.brierScore, 4)}</dd>
                     <dt>Pre-onset Brier / ECE / PR-AUC</dt>

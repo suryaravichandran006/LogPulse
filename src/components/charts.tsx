@@ -50,10 +50,10 @@ export function RiskTimelineChart({
       aria-label={`Observed risk timeline for ${ls.map((l) => l.label).join(", ")}. Peak risk ${peak.toFixed(0)} of 100. Forecast shading marks a hypothetical window, not an observed outage.`}
     >
       <ResponsiveContainer width="100%" height={height}>
-        <ComposedChart data={data} margin={{ top: 8, right: 12, bottom: 0, left: -18 }}>
+        <ComposedChart data={data} margin={{ top: 14, right: 20, bottom: 0, left: 0 }}>
           <CartesianGrid strokeDasharray="3 3" />
           <XAxis dataKey="ts" type="number" domain={["dataMin", "dataMax"]} tickFormatter={fmtTime} {...axis} />
-          <YAxis domain={[0, 100]} {...axis} />
+          <YAxis domain={[0, 100]} width={35} {...axis} />
           <Tooltip {...tip} />
           <ReferenceLine
             y={high}
@@ -76,19 +76,17 @@ export function RiskTimelineChart({
               fillOpacity={0.15}
               stroke="#a78bfa"
               strokeDasharray="3 3"
-              label={{ value: forecast.label, fill: "#a78bfa", fontSize: 12 }}
             />
           )}
           <ReferenceLine
             x={asOf}
             stroke="var(--accent)"
-            label={{ value: "Cutoff", fill: "var(--accent)", fontSize: 12, position: "insideTopLeft" }}
           />
           {ls.length > 1 && <Legend wrapperStyle={{ fontSize: 12 }} />}
           {ls.length === 1 && (
             <Area
               dataKey={ls[0].key}
-              type="monotone"
+              type="stepAfter"
               fill="var(--accent)"
               fillOpacity={0.1}
               stroke="none"
@@ -99,7 +97,7 @@ export function RiskTimelineChart({
           {ls.map((l, i) => (
             <Line
               key={l.key}
-              type="monotone"
+              type="stepAfter"
               dataKey={l.key}
               name={l.label}
               stroke={PALETTE[i % PALETTE.length]}
@@ -111,6 +109,10 @@ export function RiskTimelineChart({
           ))}
         </ComposedChart>
       </ResponsiveContainer>
+      <div className="flex flex-wrap gap-x-4 gap-y-1 px-2 text-xs text-mute">
+        <span><b className="text-accent">│</b> Cutoff {fmtTime(asOf)} UTC</span>
+        {forecast && <span><b className="text-violet-300">┄</b> {forecast.label} {fmtTime(forecast.from)}–{fmtTime(forecast.to)} UTC</span>}
+      </div>
     </div>
   );
 }

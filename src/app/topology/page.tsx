@@ -4,22 +4,24 @@ import { useMemo, useState } from "react";
 import { useApp } from "@/components/AppProvider";
 
 import { GraphView } from "@/components/GraphView";
-import { Card, Empty, HealthBadge, PageHeader, RiskBadge, healthColor, pctf } from "@/components/ui";
+import { Card, Empty, HealthBadge, PageHeader, RiskBadge, healthColor, inputCls, pctf } from "@/components/ui";
 import type { GraphEdge, GraphNode } from "@/lib/engine/types";
 
 export default function Topology() {
   const { analysis: a } = useApp();
   const [source, setSource] = useState("All");
+  const [health, setHealth] = useState("");
   const [sel, setSel] = useState<string | null>(null);
   const g = useMemo(() => {
     if (!a) return null;
-    const nodes: GraphNode[] = a.services.map((s) => ({
+    const nodes: GraphNode[] = a.services.filter(s => !health || s.status === health).map((s) => ({
       id: `svc:${s.service}`,
       type: s.tier === 0 ? "infrastructure" : "service",
       label: s.label,
       service: s.service,
       detail: `${s.status} · risk ${s.risk.score}`,
     }));
+    const ids = new Set(nodes.map(n => n.id));
     const edges: GraphEdge[] = a.topology.edges
       .filter((e) => source === "All" || e.source === source || e.source === "both")
       .map((e) => ({
@@ -30,12 +32,14 @@ export default function Topology() {
         inferred: e.source === "inferred",
         label: e.source,
       }));
-    return { nodes, edges };
-  }, [a, source]);
+    return { nodes, edges: edges.filter(e => ids.has(e.source) && ids.has(e.target)) };
+  }, [a, source, health]);
   if (!a || !g) return <Empty title="No analysis available" />;
-  const s = a.services.find((x) => `svc:${x.service}` === sel);
+  const visible = new Set(g.nodes.map(n => n.id));
+  const s = a.services.find(x => `svc:${x.service}` === sel && visible.has(sel))
+    ?? a.services.filter(x => visible.has(`svc:${x.service}`)).sort((x, y) => y.risk.score - x.risk.score)[0];
   const trans = (start: string, dir: "up" | "down") => {
-    const seen = new Set<string>();
+    const seen = new Set<string>([start]);
     const st = [start];
     while (st.length) {
       const c = st.pop()!;
@@ -47,6 +51,7 @@ export default function Topology() {
         }
       }
     }
+    seen.delete(start);
     return [...seen];
   };
   const blast = s ? trans(s.service, "down") : [];
@@ -70,14 +75,21 @@ export default function Topology() {
               </button>
             ))}
           </div>
-          <GraphView
+          <label className="mb-3 flex items-center gap-2 text-xs text-mute">
+            Health
+            <select className={inputCls} value={health} onChange={e => { setHealth(e.target.value); setSel(null); }}>
+              <option value="">All health states</option>
+              {Object.keys(healthColor).map(h => <option key={h} value={h}>{h.replace("_", " ")}</option>)}
+            </select>
+          </label>
+          {g.nodes.length === 0 ? <Empty title="No services match this health filter" /> : <GraphView
             nodes={g.nodes}
             edges={g.edges}
             selectedId={sel}
             onSelect={setSel}
             highlightPath={false}
             nodeFill={(n) => healthColor[a.services.find((x) => `svc:${x.service}` === n.id)?.status ?? "unknown"]}
-          />
+          />}
           <div className="mt-2 flex flex-wrap gap-3 text-xs text-mute">
             {(["healthy", "degraded", "at_risk", "critical", "unknown"] as const).map((h) => (
               <span key={h} className="flex items-center gap-1">
@@ -87,7 +99,7 @@ export default function Topology() {
             ))}
           </div>
         </Card>
-        <Card title={s ? s.label : "Service details"}>
+        <Card title={s ? s.label : "Service details"} subtitle={s && !sel ? "Highest-risk visible service" : undefined}>
           {!s && (
             <p className="text-sm text-mute">Select a service to see health, dependencies and potential blast radius.</p>
           )}
@@ -111,7 +123,7 @@ export default function Topology() {
                 <dd>{[s.cpu, s.memory, s.disk].map((v) => (v == null ? "n/a" : `${v.toFixed(0)}%`)).join(" / ")}</dd>
                 <dt className="text-mute">Active anomalies</dt>
                 <dd>{s.activeAnomalies}</dd>
-                <dt className="text-mute">Incidents</dt>
+                <dt className="text-mute">Observed incidents</dt>
                 <dd>
                   {s.incidentIds.length
                     ? s.incidentIds.map((id) => (
@@ -159,9 +171,9 @@ export default function Topology() {
             </thead>
             <tbody>
               {a.topology.edges
-                .filter((e) => source === "All" || e.source === source || e.source === "both")
+                .filter((e) => g.edges.some(edge => edge.id === `${e.from}>${e.to}`))
                 .map((e) => (
-                  <tr key={`${e.from}${e.to}`} className="border-t border-line">
+                  <tr key={`${e.from}>${e.to}`} className="border-t border-line">
                     <td className="py-1">{e.from}</td>
                     <td>{e.to}</td>
                     <td>

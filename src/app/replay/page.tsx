@@ -50,6 +50,7 @@ interface Score {
 export default function Replay() {
   const { analysis: a, datasets, datasetId, setDatasetId, setAsOf, setReplayActive, replayActive, loading, url } = useApp();
   const [playing, setPlaying] = useState(false);
+  const [seek, setSeek] = useState<{ from: number; to: number } | null>(null);
   const [speed, setSpeed] = useState(1);
   const [result, setResult] = useState<{ request: string; score: Score } | null>(null);
   const request = url("replay/score");
@@ -90,7 +91,15 @@ export default function Replay() {
     setReplayActive(true);
     setAsOf(ms === "end" ? ms : Math.min(a.rangeEnd, Math.max(firstWindow, ms)));
   };
-  const top = a.incidents[0];
+  const seekPending = seek?.from === a.asOfMs && seek.to !== a.asOfMs;
+  const top = [...a.incidents].sort((x, y) => y.riskScore - x.riskScore)[0];
+  const cutoffEvents = a.activity.filter((event) => event.ts <= a.asOfMs);
+  const currentEvents = cutoffEvents.filter((event) => event.ts > a.asOfMs - stepMs);
+  const highestRisk = a.services
+    .filter((service) => service.status !== "unknown" && ["high", "critical"].includes(service.risk.riskClass))
+    .sort((x, y) => y.risk.score - x.risk.score);
+  const nextForecast = a.predictions.filter((p) => p.status === "forecast" && p.etaWindow)
+    .sort((x, y) => x.etaWindow!.fromMs - y.etaWindow!.fromMs)[0];
   const m = score?.measured;
   const tr = score?.truth;
   return (
@@ -124,7 +133,7 @@ export default function Replay() {
       </PageHeader>
 
       <Card
-        title="Playback"
+        title="Replay controller"
         subtitle={a.baselineReady ? "Historical analysis · completed windows only" : "Learning baseline"}
       >
         <div className="flex flex-wrap items-center gap-2">
@@ -149,7 +158,7 @@ export default function Replay() {
           <Btn
             onClick={() => {
               setPlaying(false);
-              activate(a.rangeStart + 30 * 60000);
+              activate(firstWindow);
             }}
           >
             <RotateCcw className="h-3.5 w-3.5" /> Reset
@@ -195,17 +204,19 @@ export default function Replay() {
           min={firstWindow}
           max={a.rangeEnd}
           step={stepMs}
-          value={a.asOfMs}
+          value={seekPending && loading ? seek.to : a.asOfMs}
+          aria-valuetext={fmtDT(seekPending && loading ? seek.to : a.asOfMs)}
           onChange={(e) => {
             setPlaying(false);
+            setSeek({ from: a.asOfMs, to: +e.target.value });
             activate(+e.target.value);
           }}
           aria-label="Replay time scrubber"
         />
-        <div className="tabnum flex justify-between text-xs text-mute">
+        {loading && <p className="text-xs text-mute" role="status">Loading cutoff. Panels still show {fmtDT(a.asOfMs)}.</p>}
+        <div className="tabnum flex flex-wrap justify-between gap-x-3 gap-y-1 text-xs text-mute">
           <span>{fmtTime(a.rangeStart)}</span>
           <span>baseline ends {fmtTime(a.baselineEndMs)}</span>
-          {tr?.onsetMs && m?.onsetReached ? <span>incident onset (ground truth) {fmtTime(tr.onsetMs)}</span> : null}
           <span>{fmtTime(a.rangeEnd)}</span>
         </div>
         {!a.baselineReady && (
@@ -215,6 +226,11 @@ export default function Replay() {
           </p>
         )}
       </Card>
+      <section aria-label="Current cutoff briefing" className="grid gap-4 rounded-xl border border-line bg-panel p-4 sm:grid-cols-3">
+        <div><h2 className="font-semibold">What changed</h2><p className="mt-1 text-sm text-mute">{currentEvents.length ? currentEvents.at(-1)?.title : "No recorded activity in this analysis window."}</p></div>
+        <div><h2 className="font-semibold">Elevated service risk</h2><p className="mt-1 text-sm text-mute">{highestRisk.length ? highestRisk.slice(0, 3).map((service) => service.label).join(", ") : a.baselineReady ? "No high or critical service risk at this cutoff." : "Not evaluated while learning baseline."}</p></div>
+        <div><h2 className="font-semibold">Next estimated crossing</h2><p className="mt-1 text-sm text-mute">{nextForecast?.etaWindow ? `${nextForecast.category} · ${nextForecast.service} · ${fmtTime(nextForecast.etaWindow.fromMs)}–${fmtTime(nextForecast.etaWindow.toMs)} UTC` : "No threshold crossing estimate at this cutoff."}</p></div>
+      </section>
       <div className="grid gap-4 xl:grid-cols-3">
         <Card title="Emerging risk" subtitle="System risk using only data available at each step" className="xl:col-span-2">
           <RiskTimelineChart
@@ -322,7 +338,7 @@ export default function Replay() {
         <Card title="What the system knows now" subtitle="Incidents, hypotheses and preventive actions at this timestamp">
           {a.incidents.length === 0 && (
             <Empty
-              title={a.benign.length ? "Benign surge explained — no incident" : "Normal operating state"}
+              title={a.benign.length ? "Benign surge explained — no incident" : a.baselineReady ? "No correlated incident at this cutoff" : "Learning baseline"}
               hint={a.benign[0]?.explanation}
             />
           )}
@@ -353,15 +369,15 @@ export default function Replay() {
           ))}
         </Card>
         <Card title="Event timeline up to now">
-          <ul className="max-h-80 space-y-1 overflow-y-auto text-sm">
-            {[...a.activity]
+          <ul tabIndex={0} aria-label="Events through the selected cutoff" className="max-h-80 space-y-1 overflow-y-auto text-sm">
+            {[...cutoffEvents]
               .reverse()
               .slice(0, 25)
               .map((e, i) => (
-                <li key={i} className="flex gap-2">
+                <li key={i} className="grid grid-cols-[3rem_minmax(0,1fr)] gap-x-2 border-b border-line pb-2 last:border-0">
                   <span className="tabnum w-11 shrink-0 text-mute">{fmtTime(e.ts)}</span>
-                  <span className="w-24 shrink-0 text-xs text-accent">{e.kind.replace(/_/g, " ")}</span>
-                  <span>
+                  <span className="text-xs text-accent">{e.kind.replace(/_/g, " ")}</span>
+                  <span className="col-start-2">
                     <b>{e.service}</b> — {e.title}
                   </span>
                 </li>

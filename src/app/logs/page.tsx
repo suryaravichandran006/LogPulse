@@ -1,13 +1,13 @@
 "use client";
 import { Drawer } from "@/components/Drawer";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
-import { Bot, ChevronDown, ChevronRight, Download } from "lucide-react";
+import { useRouter, useSearchParams } from "next/navigation";
+import { Suspense, useEffect, useState } from "react";
+import { Bot, ChevronRight, Copy, Download, Search } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { EvidenceChip } from "@/components/common";
-import { Btn, Card, Empty, PageHeader, SeverityBadge, Spinner, api, cx, fmtDT, inputCls } from "@/components/ui";
-import type { LogEvent } from "@/lib/engine/types";
+import { Btn, Card, Empty, PageHeader, Spinner, api, cx, fmtDT, inputCls } from "@/components/ui";
+import { METRIC_NAMES, type LogEvent } from "@/lib/engine/types";
 
 type Row = LogEvent & { anomalyIds: string[]; incidentIds: string[] };
 interface Resp {
@@ -17,8 +17,6 @@ interface Resp {
   pageSize: number;
   facets: { services: string[]; severities: string[]; components: string[] };
 }
-const sevMap = (s: string) => (s === "fatal" ? "critical" : s === "error" ? "high" : s === "warn" ? "medium" : "info");
-
 const initial = {
   q: "",
   severity: "",
@@ -35,25 +33,36 @@ const initial = {
   related: "",
 };
 export default function Logs() {
+  return <Suspense fallback={<Spinner label="Loading Log Explorer…" />}><LogWorkspace /></Suspense>;
+}
+
+function LogWorkspace() {
   const { analysis: a, url } = useApp();
   const router = useRouter();
-  const [f, setF] = useState(initial);
+  const params = useSearchParams();
+  const queryFromRoute = (params.get("q") ?? "").slice(0, 300);
+  const [f, setF] = useState(() => ({ ...initial, q: queryFromRoute }));
   const [pageNo, setPageNo] = useState(1);
   const [data, setData] = useState<Resp | null>(null);
   const [loading, setLoading] = useState(false);
   const [err, setErr] = useState<string | null>(null);
   const [open, setOpen] = useState<string | null>(null);
+  const [copyStatus, setCopyStatus] = useState("");
+  const [revision, retry] = useState(0);
   useEffect(() => {
-    const q = new URLSearchParams(window.location.search).get("q");
-    if (!q) return;
-    const t = setTimeout(() => setF((x) => ({ ...x, q })), 0);
-    return () => clearTimeout(t);
-  }, []);
+    const timer = setTimeout(() => {
+      setF({ ...initial, q: queryFromRoute });
+      setPageNo(1);
+      setOpen(null);
+    }, 0);
+    return () => clearTimeout(timer);
+  }, [queryFromRoute]);
   useEffect(() => {
     const abort = new AbortController();
     const timer = setTimeout(() => {
       if (!a) return;
       setLoading(true);
+      setErr(null);
       const p: Record<string, string> = { page: String(pageNo), pageSize: "40", sort: f.sort, order: f.order };
       (["q", "severity", "service", "component", "errorCode", "trace", "template", "related"] as const).forEach(
         (k) => f[k] && (p[k] = f[k]),
@@ -63,6 +72,7 @@ export default function Logs() {
       if (f.includeMetrics) p.includeMetrics = "1";
       api<Resp>(url("logs", p), { signal: abort.signal })
         .then((d) => {
+          if (abort.signal.aborted) return;
           setData(d);
           setErr(null);
         })
@@ -77,13 +87,28 @@ export default function Logs() {
       clearTimeout(timer);
       abort.abort();
     };
-  }, [a, url, f, pageNo]);
+  }, [a, url, f, pageNo, revision]);
   if (!a) return <Empty title="No analysis available" />;
   const set = (k: string, v: string | boolean) => {
     setOpen(null);
+    setCopyStatus("");
     setPageNo(1);
     setF((x) => ({ ...x, [k]: v, ...(k === "related" ? {} : { related: "" }) }));
   };
+  const active = [
+    f.q && "Text query", f.severity && `Severity: ${f.severity}`, f.service && `Service: ${f.service}`,
+    f.component && "Component", f.errorCode && "Error code", f.trace && "Trace ID",
+    f.template && "Template", f.anomalyOnly && "Anomaly-only", f.incidentOnly && "Incident-linked",
+    f.includeMetrics && "Metric snapshots",
+  ].filter(Boolean);
+  async function copy(label: string, value: string) {
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopyStatus(`${label} copied.`);
+    } catch {
+      setCopyStatus(`Could not copy ${label.toLowerCase()}. Select and copy it manually.`);
+    }
+  }
   return (
     <div className="space-y-4">
       <PageHeader title="Log Explorer" subtitle="Search redacted events through the analysis cutoff.">
@@ -93,10 +118,19 @@ export default function Logs() {
       </PageHeader>
 
       <Card>
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+          <h2 className="flex items-center gap-2 font-semibold"><Search size={16} aria-hidden="true" /> Event query</h2>
+          <details className="max-w-full text-sm text-mute">
+            <summary className="text-accent">Query syntax</summary>
+            <p className="mt-2 max-w-md">Use plain words, quoted phrases, or fields: service, severity, message, trace, component, code, template, host and type.</p>
+            <p className="mt-1">Example: <code>service:database severity:warn &quot;slow query&quot;</code></p>
+          </details>
+        </div>
         <div className="grid gap-2 md:grid-cols-4">
           <input
             className={cx(inputCls, "md:col-span-2")}
-            placeholder='service:database severity:warning "slow query"'
+            placeholder="Search events by message or service"
+            maxLength={300}
             value={f.q}
             onChange={(e) => set("q", e.target.value)}
             aria-label="Query"
@@ -166,6 +200,8 @@ export default function Logs() {
               value={`${f.sort}:${f.order}`}
               onChange={(e) => {
                 const [s, o] = e.target.value.split(":");
+                setPageNo(1);
+                setOpen(null);
                 setF((x) => ({ ...x, sort: s, order: o }));
               }}
               aria-label="Sort"
@@ -205,6 +241,11 @@ export default function Logs() {
             </Btn>
           )}
         </div>
+        <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-line pt-3 text-xs text-mute" aria-label="Applied filters">
+          {f.related ? <span>Related events view · other query filters are not applied</span> : active.length ? active.map((label) => (
+            <span key={String(label)} className="rounded border border-line bg-panel2 px-2 py-1">{label}</span>
+          )) : <span>No filters applied</span>}
+        </div>
       </Card>
       <Card
         title={`${data?.total.toLocaleString() ?? "…"} events`}
@@ -224,60 +265,39 @@ export default function Logs() {
       >
         {err && (
           <p className="text-red-300" role="alert">
-            {err}
+            {err} <Btn onClick={() => retry((n) => n + 1)}>Retry</Btn>
           </p>
         )}
         {loading && !data && <Spinner />}
         {data && !data.items.length && (
           <Empty title="No matching events" hint="Loosen the filters or advance the analysis time." />
         )}
-        {data && data.items.length > 0 && (
-          <div className="mb-3 flex flex-wrap items-center gap-3 text-xs text-mute">
-            This page
-            {Object.entries(
-              data.items.reduce<Record<string, number>>((counts, event) => {
-                counts[event.severity] = (counts[event.severity] ?? 0) + 1;
-                return counts;
-              }, {}),
-            ).map(([level, count]) => (
-              <button
-                className="flex items-center gap-2 rounded p-1 hover:bg-panel2"
-                key={level}
-                onClick={() => set("severity", level)}
-              >
-                {level} · {count}
-                <span className="h-2 rounded bg-accent" style={{ width: (80 * count) / data.items.length }} />
-              </button>
-            ))}
+        <p role="status" className="mb-2 text-xs text-mute">
+          {loading ? "Updating results…" : data ? `${data.items.length} events on this page · UTC` : ""}
+        </p>
+        {!!data?.items.length && (
+          <div aria-hidden="true" className="hidden grid-cols-[9rem_5rem_minmax(7rem,1fr)_minmax(12rem,3fr)_1rem] gap-3 border-b border-line px-2 pb-2 text-xs font-medium text-mute lg:grid">
+            <span>Timestamp (UTC)</span><span>Severity</span><span>Service</span><span>Message</span>
           </div>
         )}
-        <ul className="divide-y divide-line">
+        <ul aria-label="Log results" aria-busy={loading} className="divide-y divide-line">
           {data?.items.map((e) => (
-            <li key={e.event_id} className="py-3 text-sm">
+            <li key={e.event_id} className="py-1">
               <button
-                className="event-row flex w-full items-start gap-2 text-left"
-                onClick={() => setOpen(open === e.event_id ? null : e.event_id)}
-                aria-expanded={open === e.event_id}
+                type="button"
+                className="grid w-full min-w-0 grid-cols-[minmax(0,1fr)_auto] items-start gap-x-3 gap-y-1.5 rounded px-2 py-2.5 text-left text-xs hover:bg-panel2 lg:grid-cols-[9rem_5rem_minmax(7rem,1fr)_minmax(12rem,3fr)_1rem]"
+                onClick={(event) => { event.currentTarget.focus(); setCopyStatus(""); setOpen(e.event_id); }}
+                aria-haspopup="dialog"
+                aria-label={`Inspect event ${e.event_id}: ${e.severity}, ${e.service_name}, ${fmtDT(e.timestamp)}`}
               >
-                {open === e.event_id ? (
-                  <ChevronDown className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                ) : (
-                  <ChevronRight className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                )}
-                <span className="tabnum w-36 shrink-0 text-mute">{fmtDT(e.timestamp).slice(5)}</span>
-                <span className="w-24 shrink-0">
-                  <SeverityBadge sev={sevMap(e.severity)} />
-                </span>
-                <span className="w-36 shrink-0 font-medium">{e.service_name}</span>
-                <span className="min-w-0 flex-1 break-words font-mono text-xs">
+                <time className="tabnum text-mute">{fmtDT(e.timestamp).slice(5)}</time>
+                <span className={cx("w-fit rounded border border-line bg-panel2 px-1.5 capitalize", e.severity === "error" || e.severity === "fatal" ? "text-red-300" : e.severity === "warn" ? "text-amber-300" : "text-mute")}>{e.severity}</span>
+                <span className="min-w-0 break-words font-medium">{e.service_name}</span>
+                <span className="col-span-2 row-start-3 min-w-0 break-words font-mono lg:col-span-1 lg:row-start-auto">
                   {e.message.length > 240 ? `${e.message.slice(0, 240)}…` : e.message}
+                  {(e.anomalyIds.length > 0 || e.incidentIds.length > 0) && <span className="ml-2 font-sans text-mute">{[e.anomalyIds.length > 0 && "Anomaly", e.incidentIds.length > 0 && "Incident-linked"].filter(Boolean).join(" · ")}</span>}
                 </span>
-                {e.anomalyIds.length > 0 && (
-                  <span className="shrink-0 rounded bg-orange-500/20 px-1 text-xs text-orange-300">anomaly</span>
-                )}
-                {e.incidentIds.length > 0 && (
-                  <span className="shrink-0 rounded bg-red-500/20 px-1 text-xs text-red-300">incident</span>
-                )}
+                <ChevronRight size={15} aria-hidden="true" className="col-start-2 row-start-2 justify-self-end text-mute lg:col-start-auto lg:row-start-auto" />
               </button>
               {open === e.event_id && (
                 <Drawer title="Log details" onDismiss={() => setOpen(null)}>
@@ -285,7 +305,16 @@ export default function Logs() {
                     <p>
                       {fmtDT(e.timestamp)} · {e.service_name} · {e.severity}
                     </p>
-                    <p className="whitespace-pre-wrap break-words font-mono text-xs">{e.message}</p>
+                    <section className="rounded border border-line bg-panel2 p-3">
+                      <h3 className="mb-2 text-sm font-semibold">Redacted event message</h3>
+                      <p className="whitespace-pre-wrap break-words font-mono text-xs">{e.message}</p>
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        <Btn onClick={() => void copy("Message", e.message)}><Copy size={14} /> Copy message</Btn>
+                        <Btn onClick={() => void copy("Event ID", e.event_id)}><Copy size={14} /> Copy event ID</Btn>
+                        {e.trace_id && <Btn onClick={() => void copy("Trace ID", e.trace_id!)}>Copy trace ID</Btn>}
+                      </div>
+                      <p role="status" className="mt-1 text-xs text-mute">{copyStatus}</p>
+                    </section>
                     <dl className="grid grid-cols-2 gap-x-4 gap-y-0.5 text-xs md:grid-cols-4">
                       {(
                         [
@@ -300,6 +329,12 @@ export default function Logs() {
                           ["duration ms", e.duration_ms],
                           ["error code", e.error_code],
                           ["source", e.source_reference],
+                          ["environment", e.environment],
+                          ["component", e.component],
+                          ["request", e.request_id],
+                          ["region", e.region],
+                          ["instance", e.instance_id],
+                          ["template message", e.message_template],
                         ] as [string, unknown][]
                       ).map(
                         ([k, v]) =>
@@ -311,8 +346,16 @@ export default function Logs() {
                           ),
                       )}
                     </dl>
+                    {METRIC_NAMES.some((metric) => e[metric] != null) && <section className="border-t border-line pt-3">
+                      <h3 className="mb-2 text-sm font-semibold">Extracted metrics</h3>
+                      <dl className="grid grid-cols-2 gap-2 text-xs">
+                        {METRIC_NAMES.filter((metric) => e[metric] != null).map((metric) => (
+                          <div key={metric}><dt className="text-mute">{metric.replaceAll("_", " ")}</dt><dd>{e[metric]}</dd></div>
+                        ))}
+                      </dl>
+                    </section>}
                     <details>
-                      <summary className="cursor-pointer text-xs text-accent">Structured attributes</summary>
+                      <summary className="cursor-pointer text-xs text-accent">Redacted structured attributes</summary>
                       <pre className="overflow-x-auto text-xs">{JSON.stringify(e.attributes, null, 2)}</pre>
                     </details>
                     <div className="flex flex-wrap gap-1.5">

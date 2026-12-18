@@ -43,17 +43,18 @@ vi.mock("./AppProvider", () => ({
 vi.mock("next/navigation", () => ({
   useRouter: () => ({}),
   usePathname: () => "/",
+  useSearchParams: () => new URLSearchParams(),
   useParams: () => ({ id: analysis.incidents[0].id }),
 }));
 const views: [ComponentType, string][] = [
   [Overview, "Risk trajectory"],
   [Incidents, "Find incident"],
-  [Detail, "Triage actions"],
-  [Predictive, "Service risk ranking"],
+  [Detail, "Acknowledge"],
+  [Predictive, "Forecast horizon"],
   [RootCause, "evidence graph"],
   [Topology, "Dependency graph"],
-  [Logs, "Advanced filters"],
-  [Replay, "Playback"],
+  [Logs, "Query syntax"],
+  [Replay, "Replay time scrubber"],
   [Advisor, "Ask the advisor"],
   [Agents, "Run "],
   [Evaluation, "Run evaluation"],
@@ -73,7 +74,7 @@ test("sign-in gates operational content and hides unconfigured identity provider
     Object.assign(context, { user: null });
     const html = renderToStaticMarkup(createElement(Shell, null, createElement(Overview)));
     expect(html).toContain("Show password");
-    expect(html).not.toMatch(/Risk trajectory|Sign in with SSO|admin@logpulse|Demo role/);
+    expect(html).not.toMatch(/Risk trajectory|Sign in with SSO|admin@logpulse|Explore demo workspace/);
   } finally {
     context.user = saved;
   }

@@ -3,7 +3,8 @@ import { useMemo, useState, useEffect } from "react";
 import Link from "next/link";
 import { useApp } from "@/components/AppProvider";
 import { EvidenceChip } from "@/components/common";
-import { GraphView } from "@/components/GraphView";
+import { EDGE_STYLE, GraphView } from "@/components/GraphView";
+import type { GraphNode } from "@/lib/engine/types";
 import { Card, Empty, PageHeader, SeverityBadge, fmtTime, inputCls } from "@/components/ui";
 
 const SEV_RANK: Record<string, number> = { info: 0, low: 1, medium: 2, high: 3, critical: 4 };
@@ -14,7 +15,8 @@ export default function RootCause() {
   const [sel, setSel] = useState<string | null>(null);
   const [minSev, setMinSev] = useState("info");
   const [svc, setSvc] = useState("");
-  const [showAnoms, setShowAnoms] = useState(false);
+  const [mode, setMode] = useState<"leading" | "path" | "full">("leading");
+  const [showAnoms, setShowAnoms] = useState(true);
   useEffect(() => {
     const id = new URLSearchParams(location.search).get("incident");
     if (id) {
@@ -39,10 +41,38 @@ export default function RootCause() {
       if (svc && n.service !== svc) return false;
       if (n.ts != null && (n.ts < from - 1 || n.ts > to + 1)) return false;
       return true;
+    }).map(n => {
+      const rec = n.type === "recommendation" ? a?.recommendations.find(r => r.id === n.refId) : undefined;
+      return rec ? { ...n, label: rec.action } : n;
     });
-    const ids = new Set(nodes.map((n) => n.id));
-    return { nodes, edges: inc.graph.edges.filter((e) => ids.has(e.source) && ids.has(e.target)), from, to };
-  }, [inc, minSev, svc, showAnoms, tFrac]);
+    const available = new Set(nodes.map((n) => n.id));
+    const edges = inc.graph.edges.filter((e) => available.has(e.source) && available.has(e.target));
+    const hypothesis = inc.hypotheses[0];
+    const focus = hypothesis ? `hyp:${hypothesis.id}` : null;
+    const pathIds = new Set(inc.blastRadius.propagationPath.map((id) => `svc:${id}`));
+    const kept = new Set<string>();
+    if (mode === "path") {
+      for (const id of pathIds) kept.add(id);
+      for (const e of edges) if (e.onPath || (pathIds.has(e.source) && pathIds.has(e.target))) {
+        kept.add(e.source);
+        kept.add(e.target);
+      }
+    } else if (mode === "leading" && focus) {
+      kept.add(focus);
+      if (hypothesis) kept.add(`svc:${hypothesis.service}`);
+      for (const e of edges) if (e.source === focus || e.target === focus) {
+        kept.add(e.source);
+        kept.add(e.target);
+      }
+      for (const id of inc.blastRadius.directlyAffected) kept.add(`svc:${id}`);
+      const nearby = new Set(kept);
+      for (const e of edges) if (e.type === "temporally_precedes" && nearby.has(e.source)) kept.add(e.target);
+      for (const n of nodes) if (n.type === "incident" || n.type === "recommendation") kept.add(n.id);
+    }
+    return kept.size
+      ? { nodes: nodes.filter(n => kept.has(n.id)), edges: edges.filter(e => kept.has(e.source) && kept.has(e.target)), from, to }
+      : { nodes, edges, from, to };
+  }, [inc, minSev, svc, showAnoms, tFrac, mode, a?.recommendations]);
   if (!a) return <Empty title="No analysis available" />;
   if (!inc || !g)
     return (
@@ -54,7 +84,13 @@ export default function RootCause() {
         />
       </div>
     );
-  const node = g.nodes.find((n) => n.id === sel);
+  const lead = inc.hypotheses[0];
+  const selectedHyp = inc.hypotheses.find(h => `hyp:${h.id}` === sel);
+  const inspectedHyp = selectedHyp ?? lead;
+  const node: GraphNode | undefined = g.nodes.find((n) => n.id === sel) ?? inc.graph.nodes.find((n) => n.id === sel)
+    ?? (inspectedHyp ? { id: `hyp:${inspectedHyp.id}`, type: "hypothesis", label: inspectedHyp.title,
+      refId: inspectedHyp.id, service: inspectedHyp.service } : undefined);
+  const relationships = node ? g.edges.filter(e => e.source === node.id || e.target === node.id) : [];
   const anom =
     node?.type === "metric_anomaly" || node?.type === "log_event" ? a.anomalies.find((x) => x.id === node.refId) : null;
   const hyp = node?.type === "hypothesis" ? inc.hypotheses.find((h) => h.id === node.refId) : null;
@@ -83,6 +119,11 @@ export default function RootCause() {
         </select>
       </PageHeader>
 
+      <div className="switches" role="group" aria-label="Investigation view">
+        {([["leading", "Leading hypothesis"], ["path", "Propagation path"], ["full", "Full evidence graph"]] as const).map(([value, label]) => (
+          <button key={value} aria-pressed={mode === value} onClick={() => { setMode(value); setSel(null); }}>{label}</button>
+        ))}
+      </div>
       <details className="fold">
         <summary>Evidence filters · {showAnoms ? "Expanded" : "Core relationships"}</summary>
         <Card title="Filters">
@@ -147,8 +188,8 @@ export default function RootCause() {
           </p>
         </Card>
         <div className="space-y-4">
-          <Card title="Selected node">
-            {!node && <p className="text-sm text-mute">Select a node to see its evidence and raw logs.</p>}
+          <Card title={sel ? "Evidence inspector" : "Leading hypothesis"}>
+            {!node && <p className="text-sm text-mute">No ranked hypothesis is available for this incident.</p>}
             {node && (
               <div className="space-y-2 text-sm">
                 <div className="text-xs uppercase tracking-wide text-mute">{node.type.replace(/_/g, " ")}</div>
@@ -193,6 +234,18 @@ export default function RootCause() {
                     </p>
                   </>
                 )}
+                {relationships.length > 0 && (
+                  <details className="fold">
+                    <summary>{relationships.length} visible relationships</summary>
+                    <ul className="mt-2 space-y-2 text-xs text-mute">
+                      {relationships.map((e) => (
+                        <li key={e.id}>{g.nodes.find(n => n.id === e.source)?.label} → {g.nodes.find(n => n.id === e.target)?.label} · {EDGE_STYLE[e.type].label}{e.label ? ` · ${e.label}` : ""}{e.inferred ? " · Inferred" : ""}</li>
+                      ))}
+                    </ul>
+                  </details>
+                )}
+                <Link className="inline-block text-accent" href={`/incidents/${inc.id}`}>Open incident</Link>
+                {node.service && <Link className="ml-3 text-accent" href={`/logs?q=${encodeURIComponent("service:" + node.service)}`}>Service logs</Link>}
                 {svcNode && (
                   <>
                     <p>
@@ -217,7 +270,7 @@ export default function RootCause() {
             <ol className="space-y-2 text-sm">
               {inc.hypotheses.slice(0, 5).map((h, i) => (
                 <li key={h.id} className={`rounded border p-2 ${i === 0 ? "border-accent/60 bg-accent/5" : "border-line"}`}>
-                  <button className="w-full text-left" onClick={() => setSel(`hyp:${h.id}`)}>
+                  <button className="w-full text-left" onClick={() => { if (i > 0) setMode("full"); setSel(`hyp:${h.id}`); }}>
                     <b>
                       {i + 1}. {h.title}
                     </b>

@@ -163,7 +163,7 @@ function LoginScreen() {
                   id="lp-password"
                 />
                 <button
-                  className="absolute right-3 top-3"
+                  className="absolute right-1 top-1/2 grid size-9 -translate-y-1/2 place-items-center rounded-md"
                   type="button"
                   onClick={() => setShow(!show)}
                   aria-label={show ? "Hide password" : "Show password"}
@@ -186,32 +186,26 @@ function LoginScreen() {
             </form>
           )}
           {demoAuthEnabled && (
-            <Card
-              title="Demo role quick sign-in (RBAC & tenant isolation)"
-              subtitle="Available because LOGPULSE_AUTH_MODE=demo. Disabled in enforced production mode."
-            >
-              <div className="grid gap-2 sm:grid-cols-2">
-                {(
-                  [
-                    ["admin", "Admin (org-default)", "Full settings, RBAC, audit & retention"],
-                    ["sre", "SRE (org-default)", "Workflow, approvals & simulations"],
-                    ["analyst", "Analyst (org-default)", "Upload, advisor, evaluation & notes"],
-                    ["viewer", "Viewer (org-default)", "Read-only dashboards & exports"],
-                    ["sandbox", "Sandbox Admin (org-sandbox)", "Isolated secondary tenant org"],
-                  ] as const
-                ).map(([r, label, desc]) => (
-                  <button
-                    key={r}
-                    disabled={busy}
-                    onClick={() => quick(r)}
-                    className="rounded border border-line bg-panel2 p-2 text-left text-sm hover:border-accent"
-                  >
-                    <div className="font-medium text-accent">{label}</div>
-                    <div className="text-xs text-mute">{desc}</div>
+            <details className="rounded-xl border border-line bg-panel">
+              <summary className="flex min-h-11 items-center justify-between px-4 font-semibold">
+                Explore demo workspace <ChevronDown size={16} aria-hidden />
+              </summary>
+              <div className="divide-y divide-line border-t border-line px-3">
+                {([
+                  ["admin", "Admin", "Settings, access and governance"],
+                  ["sre", "SRE", "Investigation, approvals and simulations"],
+                  ["analyst", "Analyst", "Datasets, evaluation and notes"],
+                  ["viewer", "Viewer", "Read-only workspace and exports"],
+                  ["sandbox", "Sandbox admin", "Separate demo organization"],
+                ] as const).map(([role, label, description]) => (
+                  <button key={role} type="button" disabled={busy} onClick={() => quick(role)}
+                    className="flex min-h-11 w-full flex-wrap items-baseline justify-between gap-x-3 rounded px-2 py-2 text-left hover:bg-panel2">
+                    <span className="font-medium text-ink">{label}</span>
+                    <span className="text-xs text-mute">{description}</span>
                   </button>
                 ))}
               </div>
-            </Card>
+            </details>
           )}
         </div>
       </div>
@@ -239,11 +233,18 @@ function Header({ onMenu, collapse }: { onMenu: () => void; collapse: () => void
   const [q, setQ] = useState("");
   const dialog = useRef<HTMLDialogElement>(null);
   const toolbar = useRef<HTMLElement>(null);
+  const datasetPicker = useRef<HTMLDetailsElement>(null);
+  const datasetSearch = useRef<HTMLInputElement>(null);
+  const [datasetQuery, setDatasetQuery] = useState("");
+  const matchingDatasets = datasets.filter((d) => d.name.toLowerCase().includes(datasetQuery.trim().toLowerCase()));
   useEffect(() => {
     function dismiss(e: MouseEvent | KeyboardEvent) {
       if (e instanceof KeyboardEvent && e.key !== "Escape") return;
       toolbar.current?.querySelectorAll("details[open]").forEach((el) => {
-        if (e instanceof KeyboardEvent || !el.contains(e.target as Node)) el.removeAttribute("open");
+        if (e instanceof KeyboardEvent || !el.contains(e.target as Node)) {
+          el.removeAttribute("open");
+          if (e instanceof KeyboardEvent && el.contains(document.activeElement)) el.querySelector("summary")?.focus();
+        }
       });
     }
     document.addEventListener("click", dismiss);
@@ -290,47 +291,40 @@ function Header({ onMenu, collapse }: { onMenu: () => void; collapse: () => void
       <button className="hidden lg:block" title="Toggle sidebar" aria-label="Toggle sidebar" onClick={collapse}>
         <PanelLeft size={18} />
       </button>
-      <label className="flex items-center gap-1.5 text-xs text-mute">
-        Dataset
-        <select
-          className={cx(inputCls, "max-w-56")}
-          value={datasetId}
-          onChange={(e) => setDatasetId(e.target.value)}
-          aria-label="Dataset selector"
-        >
-          <optgroup label="Synthetic demo scenarios">
-            {datasets
-              .filter((d) => d.kind === "demo" && d.synthetic)
-              .map((d) => (
-                <option key={d.id} value={d.id}>
-                  {d.name}
-                </option>
-              ))}
-          </optgroup>
-          {datasets.some((d) => d.kind === "demo" && !d.synthetic) && (
-            <optgroup label="LogHub public benchmarks">
-              {datasets
-                .filter((d) => d.kind === "demo" && !d.synthetic)
-                .map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name}
-                  </option>
-                ))}
-            </optgroup>
-          )}
-          {datasets.some((d) => d.kind === "upload") && (
-            <optgroup label="Uploaded datasets (tenant-scoped)">
-              {datasets
-                .filter((d) => d.kind === "upload")
-                .map((d) => (
-                  <option key={d.id} value={d.id}>
-                    {d.name}
-                  </option>
-                ))}
-            </optgroup>
-          )}
-        </select>
-      </label>
+      <details className="dataset-picker" ref={datasetPicker} onToggle={(e) => {
+        if (e.currentTarget.open) {
+          setDatasetQuery("");
+          requestAnimationFrame(() => datasetSearch.current?.focus());
+        }
+      }}>
+        <summary aria-label={ds?.name ? `Dataset selector: ${ds.name}` : "Dataset selector"} title={ds?.name}>
+          <Database size={16} aria-hidden />
+          <span className="truncate">{ds?.name ?? "Select dataset"}</span>
+          <ChevronDown size={14} aria-hidden />
+        </summary>
+        <div className="popover" aria-label="Available datasets">
+          <label htmlFor="lp-dataset-search" className="sr-only">Search datasets</label>
+          <input ref={datasetSearch} id="lp-dataset-search" placeholder="Search datasets"
+            className={cx(inputCls, "w-full")} value={datasetQuery} onChange={(e) => setDatasetQuery(e.target.value)} />
+          <ul className="mt-2 max-h-56 divide-y divide-line overflow-y-auto">
+            {matchingDatasets.map((d) => (
+              <li key={d.id}>
+                <button type="button" aria-pressed={d.id === datasetId}
+                  className="flex min-h-11 w-full items-center justify-between gap-2 rounded px-2 py-2 text-left hover:bg-panel2"
+                  onClick={() => {
+                    setDatasetId(d.id);
+                    if (datasetPicker.current) datasetPicker.current.open = false;
+                    datasetPicker.current?.querySelector("summary")?.focus();
+                  }}>
+                  <span className={cx("min-w-0 font-medium", d.id === datasetId && "text-accent")}>{d.name}</span>
+                  <span className="shrink-0 text-xs text-mute">{d.synthetic ? "Synthetic" : d.kind === "upload" ? "Upload" : "LogHub"}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+          {!matchingDatasets.length && <p role="status">No datasets match your search.</p>}
+        </div>
+      </details>
       <details className="source">
         <summary>
           {replayActive ? "Replay" : "Historical"} · {mode} <ChevronDown size={14} />
@@ -366,7 +360,7 @@ function Header({ onMenu, collapse }: { onMenu: () => void; collapse: () => void
       </span>
       <button className="search-launch ml-auto" aria-label="Search workspace" onClick={() => dialog.current?.showModal()}>
         <Search size={17} />
-        <span className="hidden xl:inline">Search　⌘ K</span>
+        <span className="hidden xl:inline">Search workspace <kbd aria-hidden="true" className="ml-1 text-xs">⌘ K</kbd></span>
       </button>
       <dialog
         ref={dialog}
@@ -407,9 +401,8 @@ function Header({ onMenu, collapse }: { onMenu: () => void; collapse: () => void
         ))}
         <Btn onClick={() => dialog.current?.close()}>Close</Btn>
       </dialog>
-      <Link href="/incidents" className="flex items-center gap-1" aria-label={alerts + " elevated incidents"}>
+      <Link href="/incidents" className="flex items-center gap-1" aria-label="Open elevated incidents" title={alerts ? alerts + " elevated incidents" : "Open Incident Center"}>
         <Bell size={18} />
-        {alerts > 0 && <b className="text-red-300">{alerts}</b>}
       </Link>
       <button onClick={toggleTheme} aria-label="Toggle light/dark theme">
         {theme === "dark" ? <Sun size={18} /> : <Moon size={18} />}
@@ -609,7 +602,7 @@ function Frame({ children }: { children: ReactNode }) {
             );
           })}
         </nav>
-        <p className="mt-auto p-3 text-xs text-mute">Advisory only · Actions require review</p>
+        <p className="rail-notice mt-auto px-3 pt-4 pb-2 text-xs text-mute">Advisory only · Actions require review</p>
       </aside>
       {open && (
         <button

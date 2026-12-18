@@ -1,10 +1,10 @@
 "use client";
+import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 import { useApp } from "@/components/AppProvider";
 import { FactorBars, ForecastChart, RiskTimelineChart } from "@/components/charts";
 import { EvidenceChip } from "@/components/common";
 import {
-  Bar,
   Btn,
   Card,
   Disclosure,
@@ -32,7 +32,12 @@ export default function Predictive() {
   if (!a) return <Empty title="No analysis available" />;
   const cur = a.services.find((s) => s.service === (sel ?? ranked[0]?.service)) ?? ranked[0];
   const preds = a.predictions.filter((p) => p.service === cur?.service);
-  const selected = preds.find((p) => p.id === forecast) ?? preds[0];
+  const selected =
+    preds.find((p) => p.id === forecast) ??
+    preds.filter((p) => p.status === "forecast" && p.etaWindow)
+      .sort((x, y) => Number(y.withinHorizon) - Number(x.withinHorizon) || x.etaWindow!.fromMs - y.etaWindow!.fromMs)[0] ??
+    preds.find((p) => p.status === "threshold_crossed") ??
+    preds[0];
   const eff = horizon ?? 30;
   const compSet = cmp.length ? cmp : cur ? [cur.service] : [];
   const lines = compSet.map((s) => ({ key: s, label: s }));
@@ -56,62 +61,125 @@ export default function Predictive() {
           Insufficient data: baseline learning is incomplete, so no risk or forecast is produced.
         </Disclosure>
       )}
-      <div className="grid gap-4 xl:grid-cols-3">
-        <Card
-          title="Service risk ranking"
-          subtitle={`Horizon ${eff} min · click a service to inspect why`}
-          className="xl:col-span-1"
-        >
-          <ul className="max-h-[480px] overflow-auto space-y-2">
-            {ranked.map((s) => (
-              <li key={s.service}>
-                <button
-                  onClick={() => {
-                    setSel(s.service);
-                    setCmp([]);
-                  }}
-                  className={`w-full rounded border p-1.5 text-left text-sm ${cur?.service === s.service ? "border-accent bg-accent/10" : "border-line hover:border-accent/50"}`}
-                >
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium">{s.label}</span>
-                    <span className="flex items-center gap-1.5">
-                      {s.status === "unknown" ? (
-                        <HealthBadge status="unknown" />
-                      ) : (
-                        <RiskBadge cls={s.risk.riskClass} score={s.risk.score} />
-                      )}
-                    </span>
-                  </div>
-                  <Bar
-                    value={s.risk.score / 100}
-                    color={
-                      s.risk.riskClass === "critical"
-                        ? "#f87171"
-                        : s.risk.riskClass === "high"
-                          ? "#fb923c"
-                          : s.risk.riskClass === "moderate"
-                            ? "#fbbf24"
-                            : "#34d399"
-                    }
-                    label={`Risk ${s.label}`}
-                  />
+      <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(228px,0.38fr)]">
+      <Card
+        title={cur ? `${cur.label} forecast` : "Service forecast"}
+        subtitle="Threshold-crossing estimates from robust trend extrapolation. Reaching a threshold is not the same as an outage."
+      >
+        {preds.length ? (
+          <div className="space-y-4">
+            <div className="switches">
+              {preds.map((p) => (
+                <button key={p.id} aria-pressed={p.id === selected.id} onClick={() => setForecast(p.id)}>
+                  {p.category} · {p.status.replaceAll("_", " ")}
                 </button>
-                <label className="ml-1 flex items-center gap-1 text-xs text-mute">
-                  <input
-                    type="checkbox"
-                    aria-label={"Compare " + s.label}
-                    checked={cmp.includes(s.service)}
-                    onChange={(e) =>
-                      setCmp((c) => (e.target.checked ? [...c, s.service].slice(-4) : c.filter((x) => x !== s.service)))
+              ))}
+            </div>
+            {[selected].map((p) => (
+              <div key={p.id} className="rounded border border-line bg-panel2 p-2.5 text-sm">
+                <div className="flex items-center justify-between">
+                  <h3 className="font-semibold">{p.category}</h3>
+                  <span
+                    className={
+                      p.status === "forecast"
+                        ? "text-violet-300"
+                        : p.status === "threshold_crossed"
+                          ? "text-red-300"
+                          : "text-amber-300"
                     }
-                  />{" "}
-                  compare
+                  >
+                    {p.status.replace(/_/g, " ")}
+                  </span>
+                </div>
+                <dl className="my-4 grid gap-3 border-y border-line py-3 sm:grid-cols-3">
+                  {[
+                    ["Current", p.current?.toFixed(2) ?? "Unavailable"],
+                    ["Threshold", p.threshold ?? "Unavailable"],
+                    ["Crossing window (UTC)", p.etaWindow ? `${fmtTime(p.etaWindow.fromMs)}–${fmtTime(p.etaWindow.toMs)}` : "Not estimated"],
+                    ["Metric", p.metric.replaceAll("_", " ")],
+                    ["Forecast horizon", `${p.horizonMinutes} min`],
+                    ["Data sufficiency", p.dataSufficiency],
+                  ].map(([k, v]) => <div key={k}><dt className="text-xs text-mute">{k}</dt><dd className="font-medium">{v}</dd></div>)}
+                </dl>
+                {p.status === "forecast" || p.status === "threshold_crossed" ? (
+                  <ForecastChart
+                    series={p.series}
+                    projection={p.projection}
+                    threshold={p.threshold}
+                    label={p.metric.replace(/_/g, " ")}
+                    asOf={a.asOfMs}
+                    height={260}
+                  />
+                ) : (
+                  <p className="my-2 rounded border border-amber-500/30 bg-amber-500/10 p-2 text-amber-200">
+                    Estimate suppressed: {p.uncertainty}
+                  </p>
+                )}
+                <p>
+                  {p.status === "forecast" && p.etaWindow ? (
+                    <>
+                      Estimated window{" "}
+                      <b>
+                        {fmtTime(p.etaWindow.fromMs)}–{fmtTime(p.etaWindow.toMs)} UTC
+                      </b>{" "}
+                      (
+                      {p.withinHorizon
+                        ? `within the ${p.horizonMinutes}-min horizon`
+                        : `beyond the ${p.horizonMinutes}-min horizon`}
+                      )
+                    </>
+                  ) : null}
+                </p>
+                <p className="text-mute">{p.uncertainty}</p>
+                <p className="mt-1 text-xs text-mute">
+                  Method: {p.method}.
+                </p>
+                <ul className="mt-1 list-disc pl-4 text-xs text-mute">
+                  {p.contributingFactors.map((f) => (
+                    <li key={f}>{f}</li>
+                  ))}
+                </ul>
+                <div className="mt-1 flex flex-wrap gap-1">
+                  <Link className="export" href="/replay">Inspect in replay</Link>
+                  {p.evidenceIds.slice(0, 4).map((e) => (
+                    <EvidenceChip key={e} id={e} />
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <Empty
+            title="No forecast for this service"
+            hint="Forecasts are produced only when a metric is trending toward its limit with enough contiguous, stable data."
+          />
+        )}
+      </Card>
+        <Card title="Service selector" subtitle="Risk-ranked · compare up to four services">
+          <ul className="max-h-64 divide-y divide-line overflow-auto lg:max-h-[520px]">
+            {ranked.map((s) => (
+              <li key={s.service} className="flex min-w-0 items-center gap-2 px-1 py-1">
+                <button
+                  type="button"
+                  onClick={() => setSel(s.service)}
+                  aria-pressed={cur?.service === s.service}
+                  className={`flex min-h-10 min-w-0 flex-1 flex-wrap items-center justify-between gap-1 rounded px-2 text-left text-sm hover:bg-panel2 ${cur?.service === s.service ? "bg-accent/10 font-semibold text-accent" : ""}`}
+                >
+                  <span>{s.label}</span>
+                  {s.status === "unknown" ? <HealthBadge status="unknown" /> : <RiskBadge cls={s.risk.riskClass} score={s.risk.score} />}
+                </button>
+                <label className="grid min-h-10 min-w-9 shrink-0 place-items-center" title={`Compare ${s.label}`}>
+                  <input type="checkbox" aria-label={`Compare ${s.label}`} checked={cmp.includes(s.service)}
+                    disabled={cmp.length >= 4 && !cmp.includes(s.service)}
+                    onChange={(e) => setCmp((c) => e.target.checked ? [...c, s.service] : c.filter((x) => x !== s.service))}
+                  />
                 </label>
               </li>
             ))}
           </ul>
         </Card>
-        <div className="space-y-4 xl:col-span-2">
+      </div>
+      <div className="space-y-4">
           {cur && !cmp.length && (
             <div className="grid gap-3 sm:grid-cols-3">
               {[
@@ -125,6 +193,14 @@ export default function Predictive() {
                 <div className="surface p-4" key={label}>
                   <div className="text-xs text-mute">{label}</div>
                   <b className="text-lg capitalize">{value}</b>
+                  {label === "Risk score" && <p className="mt-1 text-xs text-mute">Heuristic; not a probability.</p>}
+                  {label === "Calibrated probability" && (
+                    <p className="mt-1 text-xs text-mute">
+                      Incident within {eff} min, not certainty of outage.
+                      {cur.risk.probabilityCalibration?.trainedOn ? ` Calibration: ${cur.risk.probabilityCalibration.trainedOn}.` : ""}
+                      {cur.risk.probabilityCalibration?.suppressionReason ? ` ${cur.risk.probabilityCalibration.suppressionReason}.` : ""}
+                    </p>
+                  )}
                 </div>
               ))}
             </div>
@@ -189,91 +265,7 @@ export default function Predictive() {
               </Card>
             </details>
           )}
-        </div>
       </div>
-      <Card
-        title={`Forecasts for ${cur?.label ?? ""}`}
-        subtitle="Threshold-crossing estimates from robust trend extrapolation. Reaching a threshold is not the same as an outage."
-      >
-        {preds.length ? (
-          <div className="space-y-4">
-            <div className="switches">
-              {preds.map((p) => (
-                <button key={p.id} aria-pressed={p.id === selected.id} onClick={() => setForecast(p.id)}>
-                  {p.category} · {p.status.replaceAll("_", " ")}
-                </button>
-              ))}
-            </div>
-            {[selected].map((p) => (
-              <div key={p.id} className="rounded border border-line bg-panel2 p-2.5 text-sm">
-                <div className="flex items-center justify-between">
-                  <b>{p.category}</b>
-                  <span
-                    className={
-                      p.status === "forecast"
-                        ? "text-violet-300"
-                        : p.status === "threshold_crossed"
-                          ? "text-red-300"
-                          : "text-amber-300"
-                    }
-                  >
-                    {p.status.replace(/_/g, " ")}
-                  </span>
-                </div>
-                {p.status === "forecast" || p.status === "threshold_crossed" ? (
-                  <ForecastChart
-                    series={p.series}
-                    projection={p.projection}
-                    threshold={p.threshold}
-                    label={p.metric.replace(/_/g, " ")}
-                    asOf={a.asOfMs}
-                    height={190}
-                  />
-                ) : (
-                  <p className="my-2 rounded border border-amber-500/30 bg-amber-500/10 p-2 text-amber-200">
-                    Estimate suppressed: {p.uncertainty}
-                  </p>
-                )}
-                <p>
-                  {p.status === "forecast" && p.etaWindow ? (
-                    <>
-                      Estimated window{" "}
-                      <b>
-                        {fmtTime(p.etaWindow.fromMs)}–{fmtTime(p.etaWindow.toMs)} UTC
-                      </b>{" "}
-                      (
-                      {p.withinHorizon
-                        ? `within the ${p.horizonMinutes}-min horizon`
-                        : `beyond the ${p.horizonMinutes}-min horizon`}
-                      )
-                    </>
-                  ) : null}
-                </p>
-                <p className="text-mute">{p.uncertainty}</p>
-                <p className="mt-1 text-xs text-mute">
-                  Method: {p.method}. Data sufficiency: {p.dataSufficiency}. Current{" "}
-                  {p.current != null ? p.current.toFixed(2) : "n/a"} / limit {p.threshold}.
-                </p>
-                <ul className="mt-1 list-disc pl-4 text-xs text-mute">
-                  {p.contributingFactors.map((f) => (
-                    <li key={f}>{f}</li>
-                  ))}
-                </ul>
-                <div className="mt-1 flex flex-wrap gap-1">
-                  {p.evidenceIds.slice(0, 4).map((e) => (
-                    <EvidenceChip key={e} id={e} />
-                  ))}
-                </div>
-              </div>
-            ))}
-          </div>
-        ) : (
-          <Empty
-            title="No forecast for this service"
-            hint="Forecasts are produced only when a metric is trending toward its limit with enough contiguous, stable data."
-          />
-        )}
-      </Card>
       <Card title="All current forecasts & predicted incident categories">
         <div className="overflow-x-auto">
           <table className="w-full min-w-[800px] text-left text-sm">

@@ -4,7 +4,7 @@ import { Database, Download, RotateCcw, Trash2, Upload } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { Btn, Card, Disclosure, Empty, PageHeader, Spinner, api, fmtDT, inputCls, pctf } from "@/components/ui";
 import type { IngestionReport, LogTemplate } from "@/lib/engine/types";
-import { CANONICAL_FIELDS } from "@/lib/engine/ingest";
+import { CANONICAL_FIELDS, LIMITS } from "@/lib/engine/ingest";
 
 interface Preview {
   format: string;
@@ -32,29 +32,42 @@ export default function DataSources() {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [mapping, setMapping] = useState<Record<string, string>>({});
   const [name, setName] = useState("");
+  const [detailError, setDetailError] = useState<{ id: string; message: string } | null>(null);
+  const [detailAttempt, setDetailAttempt] = useState(0);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
   useEffect(() => {
     let active = true;
     api<Detail>(`/api/v1/datasets/${encodeURIComponent(datasetId)}`)
       .then((d) => {
-        if (active) setDetail({ ...d, id: datasetId });
+        if (active) {
+          setDetail({ ...d, id: datasetId });
+          setDetailError(null);
+        }
       })
-      .catch(() => {
-        if (active) setDetail(null);
+      .catch((error: unknown) => {
+        if (active) {
+          setDetail(null);
+          setDetailError({ id: datasetId, message: error instanceof Error ? error.message : "Could not load ingestion report." });
+        }
       });
     return () => {
       active = false;
     };
-  }, [datasetId]);
+  }, [datasetId, detailAttempt]);
   const activeDetail = detail?.id === datasetId ? detail : null;
   const [filter, setFilter] = useState("All");
+  const [query, setQuery] = useState("");
+  const matches = datasets.filter((d) =>
+    (filter === "All" || filter === (d.kind === "upload" ? "Uploads" : d.synthetic ? "Synthetic" : "LogHub")) &&
+    `${d.name} ${d.description}`.toLowerCase().includes(query.trim().toLowerCase())
+  );
   const onFile = async (f: File | null) => {
     setPreview(null);
     setMsg(null);
     if (!f) return;
-    if (f.size > 10 * 1024 * 1024)
-      return setMsg({ ok: false, text: `File is ${(f.size / 1048576).toFixed(1)} MB; the limit is 10 MB.` });
+    if (f.size > LIMITS.maxBytes)
+      return setMsg({ ok: false, text: `File is ${(f.size / 1048576).toFixed(1)} MB; the limit is ${LIMITS.maxBytes / 1048576} MB.` });
     const content = await f.text();
     setFile({ name: f.name, content });
     setName(f.name);
@@ -128,8 +141,13 @@ export default function DataSources() {
           {msg.text}
         </div>
       )}
-      <div className="grid items-start gap-4 xl:grid-cols-2">
+      <div className="grid items-start gap-4 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
         <Card title="Datasets" subtitle="Select to analyse. Synthetic scenarios are seeded and reproducible.">
+          <label className="mb-3 block text-xs text-mute">
+            Find a dataset
+            <input className={inputCls + " mt-1 w-full"} type="search" value={query}
+              onChange={(e) => setQuery(e.target.value)} placeholder="Search names and descriptions" />
+          </label>
           <div className="switches">
             {["All", "Synthetic", "LogHub", "Uploads"].map((k) => (
               <button key={k} aria-pressed={filter === k} onClick={() => setFilter(k)}>
@@ -137,29 +155,23 @@ export default function DataSources() {
               </button>
             ))}
           </div>
-          {filter === "Uploads" && !datasets.some((d) => d.kind === "upload") && (
-            <p className="py-6 text-mute">No uploaded datasets.</p>
-          )}
-          <ul className="mt-3 max-h-[480px] overflow-auto space-y-2">
-            {datasets
-              .filter(
-                (d) =>
-                  filter === "All" || filter === (d.kind === "upload" ? "Uploads" : d.synthetic ? "Synthetic" : "LogHub"),
-              )
-              .map((d) => (
+          {!matches.length && <p role="status" className="py-6 text-mute">No matching datasets.</p>}
+          <ul className="mt-3 max-h-[520px] divide-y divide-line overflow-auto">
+            {matches.map((d) => (
                 <li
                   key={d.id}
-                  className={`flex items-center gap-2 rounded border p-2 text-sm ${d.id === datasetId ? "border-accent bg-accent/10" : "border-line"}`}
+                  className={`flex flex-wrap items-start gap-3 px-2 py-3 text-sm ${d.id === datasetId ? "bg-accent/10" : ""}`}
                 >
                   <Database className="h-4 w-4 shrink-0 text-mute" aria-hidden />
-                  <div className="min-w-0 flex-1">
+                  <div className="min-w-40 flex-1">
                     <div className="font-medium">
                       {d.name}{" "}
                       {d.synthetic && (
                         <span className="ml-1 rounded bg-amber-500/20 px-1 text-xs text-amber-300">SYNTHETIC</span>
                       )}
                     </div>
-                    <div className="truncate text-xs text-mute">{d.description}</div>
+                    <p className="mt-1 text-xs text-mute">{d.description}</p>
+                    <p className="mt-1 text-xs text-mute">{d.kind === "upload" ? "Organization upload" : d.synthetic ? "Seeded scenario" : "Public LogHub benchmark"}</p>
                   </div>
                   {d.id !== datasetId ? (
                     <Btn onClick={() => setDatasetId(d.id)}>Analyse</Btn>
@@ -177,10 +189,10 @@ export default function DataSources() {
         </Card>
         <Card
           title="Upload a log file"
-          subtitle="Limit 10 MB / 200k lines. Supported: .log .txt .csv .tsv .json .jsonl .ndjson .out"
+          subtitle={`Up to ${LIMITS.maxBytes / 1048576} MB and ${LIMITS.maxLines.toLocaleString()} lines. Supports .log, .txt, .csv, .tsv, .json, .jsonl, .ndjson and .out.`}
         >
           <label
-            className="block cursor-pointer rounded-xl border border-dashed border-line bg-app p-6 text-center hover:border-accent"
+            className="block cursor-pointer rounded-xl border border-dashed border-line bg-app p-4 text-center hover:border-accent"
             onDragOver={(e) => e.preventDefault()}
             onDrop={(e) => {
               e.preventDefault();
@@ -265,7 +277,12 @@ export default function DataSources() {
         }
       >
         {!rep ? (
-          <Spinner />
+          detailError?.id === datasetId ? (
+            <div role="alert" className="space-y-2">
+              <p>{detailError.message}</p>
+              <Btn onClick={() => { setDetailError(null); setDetailAttempt((n) => n + 1); }}>Retry report</Btn>
+            </div>
+          ) : <Spinner label="Loading ingestion report…" />
         ) : (
           <div className="space-y-3 text-sm">
             {rep.synthetic && (
@@ -274,51 +291,42 @@ export default function DataSources() {
                 used only for evaluation.
               </Disclosure>
             )}
-            <dl className="grid grid-cols-2 gap-3 md:grid-cols-4 xl:grid-cols-6">
-              {(
-                [
+            <section aria-label="Ingestion summary" className="border-b border-line pb-4">
+              <h3 className="mb-2 font-semibold">Summary</h3>
+              <dl className="grid grid-cols-2 gap-3 md:grid-cols-4">
+                {[
                   ["Format", rep.format],
                   ["Total records", rep.totalRecords.toLocaleString()],
                   ["Parsed", rep.parsedRecords.toLocaleString()],
                   ["Rejected", rep.rejectedRecords],
-                  ["Duplicates", rep.duplicateRecords],
-                  ["Missing timestamps", rep.missingTimestamps],
-                  ["Missing service", rep.missingServices],
-                  ["Missing severity", rep.missingSeverity],
-                  ["Redactions applied", rep.redactions],
                   ["Parse success", pctf(rep.totalRecords ? rep.parsedRecords / rep.totalRecords : null)],
                   ["From", fmtDT(rep.timeRange?.start)],
                   ["To", fmtDT(rep.timeRange?.end)],
-                ] as [string, string | number][]
-              ).map(([k, v]) => (
-                <div key={k}>
-                  <dt className="text-xs text-mute">{k}</dt>
-                  <dd className="tabnum text-sm font-semibold">{v}</dd>
-                </div>
-              ))}
-            </dl>
-            <p>
-              <b>Services discovered ({rep.services.length}):</b> {rep.services.join(", ")}
-            </p>
-            <p>
-              <b>Severity distribution:</b>{" "}
-              {Object.entries(rep.severityDistribution)
-                .map(([k, v]) => `${k}: ${v.toLocaleString()}`)
-                .join(" · ")}
-            </p>
-            <p>
-              <b>Metric fields available:</b> {rep.metricFields.join(", ") || "none"}
-            </p>
-            {rep.warnings.length > 0 && (
-              <div>
-                <b>Data quality warnings</b>
-                <ul className="list-disc pl-5 text-amber-300">
-                  {rep.warnings.map((w) => (
-                    <li key={w}>{w}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
+                ].map(([label, value]) => <div key={label}><dt className="text-xs text-mute">{label}</dt><dd className="font-semibold">{value}</dd></div>)}
+              </dl>
+            </section>
+            <div className="grid gap-4 md:grid-cols-2">
+              <section aria-label="Data quality">
+                <h3 className="mb-2 font-semibold">Data quality</h3>
+                <p className="mb-2 text-xs text-mute">Missing fields are reported separately from parsing rejections.</p>
+                <dl className="grid grid-cols-2 gap-2">
+                  {[
+                    ["Duplicates", rep.duplicateRecords],
+                    ["Missing timestamps", rep.missingTimestamps],
+                    ["Missing service", rep.missingServices],
+                    ["Missing severity", rep.missingSeverity],
+                    ["Redactions applied", rep.redactions],
+                  ].map(([label, value]) => <div key={label}><dt className="text-xs text-mute">{label}</dt><dd className="font-semibold">{value}</dd></div>)}
+                </dl>
+                {rep.warnings.length > 0 && <ul className="mt-2 list-disc pl-5 text-amber-300">{rep.warnings.map((w) => <li key={w}>{w}</li>)}</ul>}
+              </section>
+              <section aria-label="Discovered services and fields" className="space-y-2">
+                <h3 className="font-semibold">Discovered services and fields</h3>
+                <p><b>Services ({rep.services.length}):</b> {rep.services.join(", ") || "None"}</p>
+                <p><b>Severity:</b> {Object.entries(rep.severityDistribution).map(([k, v]) => `${k}: ${v.toLocaleString()}`).join(" · ") || "No severity values"}</p>
+                <p><b>Metric fields:</b> {rep.metricFields.join(", ") || "None"}</p>
+              </section>
+            </div>
             <details>
               <summary className="cursor-pointer text-accent">Field mapping used</summary>
               <pre className="overflow-auto rounded bg-panel2 p-2 text-xs">{JSON.stringify(rep.mapping, null, 2)}</pre>

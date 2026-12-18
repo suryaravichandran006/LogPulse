@@ -1,5 +1,5 @@
 "use client";
-import { useMemo, useRef, useState, useEffect } from "react";
+import { useMemo, useRef, useState, useEffect, useId } from "react";
 import type { EdgeType, GraphEdge, GraphNode } from "@/lib/engine/types";
 import { healthColor, inputCls, Btn } from "./ui";
 
@@ -31,43 +31,61 @@ export interface LaidNode extends GraphNode {
   health?: string;
 }
 
-export function layoutGraph(nodes: GraphNode[], edges: GraphEdge[]): { nodes: LaidNode[]; width: number; height: number } {
-  const svc = nodes.filter((n) => n.type === "service" || n.type === "infrastructure");
-  const ids = new Set(svc.map((n) => n.id));
-  const rank = new Map<string, number>(svc.map((n) => [n.id, 0]));
-  const dep = edges.filter((e) => e.type === "depends_on" && ids.has(e.source) && ids.has(e.target));
-  for (let it = 0; it < 12; it++)
-    for (const e of dep) rank.set(e.target, Math.max(rank.get(e.target)!, rank.get(e.source)! + 1));
-  const attached = new Map<string, GraphNode[]>();
-  const side: GraphNode[] = [];
-  for (const n of nodes) {
-    if (ids.has(n.id)) continue;
-    if (["incident", "hypothesis", "recommendation"].includes(n.type)) side.push(n);
-    else {
-      const k = `svc:${n.service}`;
-      if (ids.has(k)) attached.set(k, [...(attached.get(k) ?? []), n]);
-      else side.push(n);
+const NODE_SYMBOL: Record<GraphNode["type"], string> = {
+  service: "●", infrastructure: "▣", metric_anomaly: "∿", log_event: "≣",
+  hypothesis: "◆", incident: "!", recommendation: "➜", deployment: "⇪",
+};
+
+function labelLines(label: string, width = 29): string[] {
+  const lines: string[] = [];
+  let line = "";
+  for (const word of label.split(/\s+/u)) {
+    const parts = word.match(new RegExp(".{1," + width + "}", "gu")) ?? [];
+    for (const part of parts) {
+      if (line && line.length + part.length + 1 > width) { lines.push(line); line = ""; }
+      line = line ? line + " " + part : part;
     }
   }
-  const rows = new Map<number, GraphNode[]>();
-  for (const n of svc) rows.set(rank.get(n.id)!, [...(rows.get(rank.get(n.id)!) ?? []), n]);
-  const laid: LaidNode[] = [];
-  let y = 30;
-  const colW = 200;
-  let maxX = 0;
-  for (const r of [...rows.keys()].sort((a, b) => a - b)) {
-    const row = rows.get(r)!.sort((a, b) => a.label.localeCompare(b.label));
-    const stack = Math.max(0, ...row.map((n) => (attached.get(n.id) ?? []).length));
-    row.forEach((n, i) => {
-      const x = 20 + i * colW;
-      laid.push({ ...n, x, y, w: 182, h: 40 });
-      (attached.get(n.id) ?? []).forEach((a, k) => laid.push({ ...a, x: x + 10, y: y + 48 + k * 36, w: 164, h: 30 }));
-      maxX = Math.max(maxX, x + 180);
-    });
-    y += 76 + stack * 36 + 20;
+  if (line) lines.push(line);
+  return lines;
+}
+
+export function layoutGraph(nodes: GraphNode[], edges: GraphEdge[]): { nodes: LaidNode[]; width: number; height: number } {
+  const onlyServices = nodes.every((n) => n.type === "service" || n.type === "infrastructure");
+  const tiers = new Map<string, number>();
+  if (onlyServices) {
+    const ids = new Set(nodes.map((n) => n.id));
+    const dependencies = edges.filter((e) => e.type === "depends_on" && ids.has(e.source) && ids.has(e.target));
+    const pending = new Set(ids);
+    while (pending.size) {
+      const ready = [...pending].filter((id) => !dependencies.some((e) => e.target === id && pending.has(e.source)));
+      // Cycles retain their real edge direction. Break only the ordering cycle.
+      for (const id of ready.length ? ready : [[...pending].sort()[0]]) {
+        pending.delete(id);
+        tiers.set(id, Math.max(0, ...dependencies.filter((e) => e.target === id && tiers.has(e.source)).map((e) => tiers.get(e.source)! + 1)));
+      }
+    }
   }
-  side.forEach((n, i) => laid.push({ ...n, x: maxX + 40, y: 30 + i * 52, w: 220, h: 40 }));
-  return { nodes: laid, width: maxX + (side.length ? 290 : 40), height: Math.max(y, side.length * 52 + 40) + 10 };
+  const lanes = new Map<number, GraphNode[]>();
+  for (const n of nodes) {
+    const rank = onlyServices ? tiers.get(n.id) ?? 0 : n.type === "service" || n.type === "infrastructure" ? 0
+      : n.type === "metric_anomaly" || n.type === "log_event" || n.type === "deployment" ? 1
+      : n.type === "hypothesis" ? 2 : n.type === "incident" ? 3 : 4;
+    lanes.set(rank, [...(lanes.get(rank) ?? []), n]);
+  }
+  const laid: LaidNode[] = [];
+  let maxY = 0;
+  [...lanes.entries()].sort(([a], [b]) => a - b).forEach(([, lane], col) => {
+    let y = 28;
+    lane.sort((a, b) => (a.service ?? "").localeCompare(b.service ?? "") || a.label.localeCompare(b.label));
+    for (const n of lane) {
+      const h = 36 + labelLines(n.label).length * 16 + (onlyServices && n.detail ? 16 : 0);
+      laid.push({ ...n, x: 24 + col * 292, y, w: 232, h });
+      y += h + 24;
+    }
+    maxY = Math.max(maxY, y);
+  });
+  return { nodes: laid, width: Math.max(280, lanes.size * 292 - 12), height: Math.max(180, maxY) };
 }
 
 export function GraphView({
@@ -87,6 +105,7 @@ export function GraphView({
   height?: number;
   nodeFill?: (n: GraphNode) => string | undefined;
 }) {
+  const markerId = useId();
   const [relation, setRelation] = useState("");
   const [zoom, setZoom] = useState<number | null>(null);
   const [query, setQuery] = useState("");
@@ -116,7 +135,7 @@ export function GraphView({
   }, [selectedId, edges]);
   const used = Array.from(new Set(allEdges.map((e) => e.type)));
   const fit = Math.min(1, size.width / lay.width, size.height / lay.height);
-  const scale = zoom ?? Math.max(0.92, fit);
+  const scale = zoom ?? Math.max(0.76, fit);
   function focus(id: string) {
     const n = pos.get(id);
     if (!n) return;
@@ -215,7 +234,7 @@ export function GraphView({
               {Object.entries(EDGE_STYLE).map(([k, s]) => (
                 <marker
                   key={k}
-                  id={`arr-${k}`}
+                  id={`${markerId}-arr-${k}`}
                   viewBox="0 0 10 10"
                   refX="9"
                   refY="5"
@@ -232,40 +251,28 @@ export function GraphView({
               const b = pos.get(e.target);
               if (!a || !b) return null;
               const st = EDGE_STYLE[e.type];
-              const x1 = a.x + a.w / 2;
-              const y1 = a.y + a.h / 2;
-              const x2 = b.x + b.w / 2;
-              const y2 = b.y + b.h / 2;
-              const dx = x2 - x1;
-              const dy = y2 - y1;
-              const len = Math.hypot(dx, dy) || 1;
-              const cutA = Math.min(len / 2, Math.abs(dy) > Math.abs(dx) * 0.4 ? a.h / 2 + 2 : a.w / 2 + 2);
-              const cutB = Math.min(len / 2, Math.abs(dy) > Math.abs(dx) * 0.4 ? b.h / 2 + 6 : b.w / 2 + 6);
-              const sx = x1 + (dx / len) * cutA;
-              const sy = y1 + (dy / len) * cutA;
-              const ex = x2 - (dx / len) * cutB;
-              const ey = y2 - (dy / len) * cutB;
-              const mx = (sx + ex) / 2 - (dy / len) * 18;
-              const my = (sy + ey) / 2 + (dx / len) * 18;
-              const dim = selectedId && !(neighbors.has(e.source) && neighbors.has(e.target));
+              const sameLane = a.x === b.x;
+              const forward = a.x < b.x;
+              const sx = sameLane || forward ? a.x + a.w : a.x;
+              const sy = a.y + a.h / 2;
+              const ex = sameLane || !forward ? b.x + b.w + 2 : b.x - 2;
+              const ey = b.y + b.h / 2;
+              const bend = sameLane ? Math.max(sx, ex) + 17 : (sx + ex) / 2;
+              const dim = selectedId && e.source !== selectedId && e.target !== selectedId;
               const path = highlightPath && e.onPath;
               return (
                 <g key={e.id} opacity={dim ? 0.12 : 1}>
                   <path
-                    d={`M ${sx} ${sy} Q ${mx} ${my} ${ex} ${ey}`}
+                    d={`M ${sx} ${sy} C ${bend} ${sy}, ${bend} ${ey}, ${ex} ${ey}`}
                     fill="none"
                     stroke={path ? "#f87171" : st.color}
                     strokeWidth={path ? 3 : st.width}
                     strokeDasharray={e.inferred ? "6 4" : st.dash}
-                    markerEnd={`url(#arr-${e.type})`}
+                    markerEnd={`url(#${markerId}-arr-${e.type})`}
                   >
                     <title>{`${st.label}${e.label ? ` — ${e.label}` : ""}${e.inferred ? " (inferred)" : ""}`}</title>
                   </path>
-                  {e.label && (e.type === "temporally_precedes" || e.type === "shares_trace") && (
-                    <text x={mx} y={my} fontSize={12} fill={st.color} textAnchor="middle">
-                      {e.label}
-                    </text>
-                  )}
+
                 </g>
               );
             })}
@@ -299,7 +306,13 @@ export function GraphView({
                     ev.stopPropagation();
                     onSelect?.(n.id);
                   }}
-                  onKeyDown={(ev) => (ev.key === "Enter" || ev.key === " ") && onSelect?.(n.id)}
+                  aria-pressed={sel}
+                  onKeyDown={(ev) => {
+                    if (ev.key === "Enter" || ev.key === " ") {
+                      ev.preventDefault();
+                      onSelect?.(n.id);
+                    }
+                  }}
                 >
                   <rect
                     width={n.w}
@@ -310,23 +323,18 @@ export function GraphView({
                     strokeWidth={sel ? 3 : isSvc ? 2 : 1.2}
                     strokeDasharray={n.type === "infrastructure" ? "5 3" : undefined}
                   />
-                  <rect width={5} height={n.h} rx={2} fill={fill} />
-                  <text x={12} y={n.h / 2 + 4} fontSize={13} fill="var(--ink)" fontWeight={isSvc ? 600 : 400}>
-                    {(n.type === "hypothesis"
-                      ? "◆ "
-                      : n.type === "recommendation"
-                        ? "➜ "
-                        : n.type === "deployment"
-                          ? "⇪ "
-                          : n.type === "metric_anomaly"
-                            ? "∿ "
-                            : n.type === "log_event"
-                              ? "≣ "
-                              : n.type === "infrastructure"
-                                ? "▣ "
-                                : "") +
-                      (n.label.length > (isSvc ? 19 : 17) ? `${n.label.slice(0, isSvc ? 18 : 16)}…` : n.label)}
+                  <text x={14} y={20} fontSize={11} fill={fill} aria-hidden>{NODE_SYMBOL[n.type]}</text>
+                  <text x={32} y={20} fontSize={10} fill="var(--mute)">
+                    {n.type.replace(/_/g, " ").toUpperCase()}
                   </text>
+                  <text x={14} y={39} fontSize={12} fill="var(--ink)" fontWeight={600}>
+                    {labelLines(n.label).map((line, i) => (
+                      <tspan key={i} x={14} dy={i === 0 ? 0 : 16}>{line}</tspan>
+                    ))}
+                  </text>
+                  {isSvc && nodeFill && n.detail && (
+                    <text x={14} y={n.h - 10} fontSize={11} fill="var(--mute)">{n.detail.replace("_", " ")}</text>
+                  )}
                   <title>{`${n.type.replace(/_/g, " ")} · ${n.label}${n.detail ? `\n${n.detail}` : ""}`}</title>
                 </g>
               );

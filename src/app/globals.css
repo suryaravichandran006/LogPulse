@@ -678,3 +678,25 @@ body:has(.drawer[open]) {
     min-width: 0;
   }
 }
+
+/* Workspace chrome keeps scope visible without competing with the page title. */
+.rail a:not([aria-current]):hover { background: var(--panel2); }
+.rail a[aria-current="page"] { box-shadow: inset 2px 0 var(--accent); font-weight: 650; }
+.dataset-picker { min-width: 0; }
+.dataset-picker > summary {
+  min-height: 36px;
+  max-width: min(26vw, 300px);
+  padding-inline: 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--ink);
+}
+.dataset-picker .popover { left: 1rem; right: auto; width: min(27rem, calc(100vw - 2rem)); }
+.toolbar .source { flex-shrink: 0; }
+.rail-notice { flex-shrink: 0; }
+@media (max-width: 639px) {
+  .toolbar { gap: 8px; }
+  .dataset-picker > summary { max-width: 34vw; padding-inline: 6px; }
+  .dataset-picker > summary > svg:first-child { display: none; }
+  .source .popover { left: 1rem; width: calc(100vw - 2rem); }
+}

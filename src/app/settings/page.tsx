@@ -1,9 +1,10 @@
 "use client";
 import { Sections } from "@/components/ui";
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Save, RotateCcw, Trash2 } from "lucide-react";
 import { useApp } from "@/components/AppProvider";
 import { Btn, Card, Disclosure, PageHeader, Spinner, api, inputCls } from "@/components/ui";
+import { validateConfig } from "@/lib/engine/config";
 import type { AnalysisConfig } from "@/lib/engine/types";
 import type { AuditLogRow, UserRecord, UserRole } from "@/db/store";
 
@@ -20,25 +21,37 @@ const Num = ({
   value,
   onChange,
   step = 1,
+  range,
 }: {
   label: string;
   hint: string;
   value: number;
   onChange: (n: number) => void;
   step?: number;
-}) => (
-  <label className="block text-sm">
-    <span className="font-medium">{label}</span>
-    <input
-      type="number"
-      step={step}
-      className={`${inputCls} mt-0.5 w-full`}
-      value={value}
-      onChange={(e) => onChange(Number(e.target.value))}
-    />
-    <span className="text-xs text-mute">{hint}</span>
-  </label>
-);
+  range?: readonly [number, number];
+}) => {
+  const hintId = useId();
+  const invalid = !!range && (!Number.isFinite(value) || value < range[0] || value > range[1]);
+  return (
+    <label className="block text-sm">
+      <span className="font-medium">{label}</span>
+      <input
+        type="number"
+        step={step}
+        min={range?.[0]}
+        max={range?.[1]}
+        aria-describedby={hintId}
+        aria-invalid={invalid || undefined}
+        className={`${inputCls} mt-0.5 w-full`}
+        value={value}
+        onChange={(e) => onChange(Number(e.target.value))}
+      />
+      <span id={hintId} className="block text-xs text-mute">{hint}
+        {range && <span className={invalid ? "block text-red-300" : "block"}>Allowed: {range[0]}–{range[1]}.</span>}
+      </span>
+    </label>
+  );
+};
 
 export default function Settings() {
   const { refresh, theme, toggleTheme, role, org, reloadDatasets } = useApp();
@@ -108,7 +121,7 @@ export default function Settings() {
   useEffect(() => {
     if (!dirty) return;
     function leave(e: MouseEvent) {
-      const link = (e.target as Element).closest("a");
+      const link = e.target instanceof Element ? e.target.closest<HTMLAnchorElement>("a[href]") : null;
       if (link && !link.target && !e.ctrlKey && !e.metaKey && !confirm("Discard unsaved configuration changes?")) {
         e.preventDefault();
         e.stopPropagation();
@@ -127,7 +140,9 @@ export default function Settings() {
   }, [dirty]);
   if (!cfg) return msg ? <p role="alert">{msg.text}</p> : <Spinner />;
   const up = <K extends keyof AnalysisConfig>(k: K, v: AnalysisConfig[K]) => setCfg({ ...cfg, [k]: v });
+  const errors = validateConfig(cfg).errors;
   const save = async () => {
+    if (errors.length) return;
     try {
       const { version: _v, ...patch } = cfg;
       void _v;
@@ -188,7 +203,7 @@ export default function Settings() {
             <Btn onClick={() => setCfg(saved)}>Discard</Btn>
           </>
         )}
-        <Btn variant="primary" disabled={!isAdmin || !dirty} onClick={save}>
+        <Btn variant="primary" disabled={!isAdmin || !dirty || errors.length > 0} onClick={save}>
           <Save className="h-3.5 w-3.5" /> Save & re-analyse
         </Btn>
         <Btn
@@ -200,6 +215,12 @@ export default function Settings() {
           <RotateCcw className="h-3.5 w-3.5" /> Reset to defaults
         </Btn>
       </PageHeader>
+      {dirty && errors.length > 0 && (
+        <div role="alert" className="rounded border border-line bg-panel p-3 text-red-300">
+          <p className="font-medium">Fix these settings before saving</p>
+          <ul className="list-disc pl-5">{errors.map((error) => <li key={error}>{error}</li>)}</ul>
+        </div>
+      )}
       {!isAdmin && (
         <Disclosure tone="warn">
           Only users with the <b>admin</b> role can modify organization settings, manage RBAC users, view security audit
@@ -217,47 +238,54 @@ export default function Settings() {
       <Sections labels={["Detection", "Forecasting", "Services & SLOs", "Privacy & theme", "Feedback", "Access & audit"]}>
         <>
           {" "}
-          <Card title="Anomaly detection">
-            <div className="grid gap-3 md:grid-cols-3">
+          <Card title="Anomaly detection" subtitle="These settings are applied to analysis only after you save.">
+            <div className="grid max-w-4xl gap-x-8 gap-y-5 sm:grid-cols-2">
               <Num
                 label="Sensitivity (1–10)"
                 hint="Higher = lower z-threshold and smaller minimum effect sizes (more alerts)."
+                range={[1, 10]}
                 value={cfg.sensitivity}
                 onChange={(n) => up("sensitivity", n)}
               />
               <Num
                 label="Analysis window (minutes)"
                 hint="Tumbling window length used for features (1–60)."
+                range={[1, 60]}
                 value={cfg.windowMinutes}
                 onChange={(n) => up("windowMinutes", n)}
               />
               <Num
                 label="Baseline window (minutes)"
                 hint="Leading period used to fit baselines (assumed normal)."
+                range={[20, 600]}
                 value={cfg.baselineMinutes}
                 onChange={(n) => up("baselineMinutes", n)}
               />
               <Num
                 label="Min samples per window"
                 hint="Minimum log events for log-derived ratios."
+                range={[1, 500]}
                 value={cfg.minSamplesPerWindow}
                 onChange={(n) => up("minSamplesPerWindow", n)}
               />
               <Num
                 label="Min baseline windows"
                 hint="Metrics with fewer baseline windows are skipped."
+                range={[3, 100]}
                 value={cfg.minBaselineWindows}
                 onChange={(n) => up("minBaselineWindows", n)}
               />
               <Num
                 label="Persistence (windows)"
                 hint="Consecutive abnormal windows required to confirm an anomaly."
+                range={[1, 6]}
                 value={cfg.persistenceWindows}
                 onChange={(n) => up("persistenceWindows", n)}
               />
               <Num
                 label="Correlation gap (minutes)"
                 hint="Max time gap for grouping anomalies into one incident."
+                range={[1, 120]}
                 value={cfg.correlationGapMinutes}
                 onChange={(n) => up("correlationGapMinutes", n)}
               />
@@ -285,12 +313,14 @@ export default function Settings() {
               <Num
                 label="Forecast windows (min samples)"
                 hint="Contiguous windows needed for a trend."
+                range={[4, 30]}
                 value={cfg.forecastWindows}
                 onChange={(n) => up("forecastWindows", n)}
               />
               <Num
                 label="Actionable-warning risk threshold"
                 hint="Incident risk at/above which a warning is raised."
+                range={[10, 95]}
                 value={cfg.warningRiskThreshold}
                 onChange={(n) => up("warningRiskThreshold", n)}
               />
@@ -487,7 +517,8 @@ export default function Settings() {
                 <Num
                   label="Data retention (days)"
                   hint="Uploaded datasets expire after this many days."
-                  value={cfg.retentionDays}
+                  range={[1, 365]}
+                value={cfg.retentionDays}
                   onChange={(n) => up("retentionDays", n)}
                 />
                 <div className="flex flex-wrap gap-2">
