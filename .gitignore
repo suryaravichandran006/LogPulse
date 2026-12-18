@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+
+# Next.js build & caches
+.next/
+out/
+build/
+next-env.d.ts
+*.tsbuildinfo
+
+# Local runtime data & test artifacts
+.logpulse-data/
+.logpulse-e2e-data/
+test-results/
+playwright-report/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# OS / editor
+.DS_Store
+*.log
+npm-debug.log*

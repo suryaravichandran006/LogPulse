@@ -1,0 +1,66 @@
+@import "tailwindcss";
+
+:root {
+  --app: #0a0f1a;
+  --panel: #101828;
+  --panel2: #162033;
+  --line: #243049;
+  --ink: #e6ecf5;
+  --mute: #8a97ad;
+  --accent: #38bdf8;
+  color-scheme: dark;
+}
+[data-theme="light"] {
+  --app: #f3f5f9;
+  --panel: #ffffff;
+  --panel2: #f0f3f8;
+  --line: #d5dbe6;
+  --ink: #0f1a2b;
+  --mute: #55627a;
+  --accent: #0369a1;
+  color-scheme: light;
+}
+
+@theme inline {
+  --color-app: var(--app);
+  --color-panel: var(--panel);
+  --color-panel2: var(--panel2);
+  --color-line: var(--line);
+  --color-ink: var(--ink);
+  --color-mute: var(--mute);
+  --color-accent: var(--accent);
+  --font-sans: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+html,
+body {
+  background: var(--app);
+  color: var(--ink);
+  font-family: var(--font-sans);
+  font-size: 14px;
+}
+* {
+  scrollbar-width: thin;
+  scrollbar-color: var(--line) transparent;
+}
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+.tabnum {
+  font-variant-numeric: tabular-nums;
+}
+@keyframes pulse-dot {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
+}
+.pulse-dot {
+  animation: pulse-dot 1.6s ease-in-out infinite;
+}
+@media (prefers-reduced-motion: reduce) {
+  .pulse-dot { animation: none; }
+}
+.recharts-text { fill: var(--mute); font-size: 11px; }
+.recharts-cartesian-grid line { stroke: var(--line); }
